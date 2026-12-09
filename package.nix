@@ -18,6 +18,7 @@ rustPlatform.buildRustPackage {
   meta = {
     description = "A Hyprland bar drawn on the CPU: workspaces, clock, bongo cat, Wi-Fi, battery, notifications";
     mainProgram = "bongobar";
+    license = lib.licenses.gpl3Only;
     platforms = lib.platforms.linux;
   };
 }

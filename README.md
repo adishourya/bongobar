@@ -48,5 +48,14 @@ Settings live in `~/.config/bongobar/config.toml` and apply the moment you save 
 Build with
 `nix-shell --run 'cargo build --release'`. Nix: `package.nix`.
 
-The NixOS snowflake (`assets/icons/`) is from [nixos-artwork](https://github.com/NixOS/nixos-artwork),
-CC-BY 4.0.
+## Licence and art
+
+bongobar is GPL-3.0 (`LICENSE`).
+
+- The bongo cat frames (`assets/critters/bongo-*.svg`) are traced from the bongo cat in the
+  [Caelestia shell](https://github.com/caelestia-dots/shell) (GPL-3.0), where bongobar began.
+- The other critters and the keyboard were drawn for bongobar.
+- The roaming orange cat (`assets/roamer/`) is the author's own art, cut from a sprite sheet with
+  `tools/prep_roamer.py`.
+- The NixOS snowflake (`assets/icons/`) is from
+  [nixos-artwork](https://github.com/NixOS/nixos-artwork), CC-BY 4.0.
