@@ -15,8 +15,10 @@ GPU driver. Rust, one event loop, pure-Rust dependencies.
   - Toasts appear top-right.
   - `x-dunst-stack-tag`/`synchronous` notifications replace in place, and `int:value` draws a meter.
   - Clicking the bell (or `bongobar ipc panel`) opens the centre. Right-click it for do-not-disturb.
-- **Critters:** bongo, cat, bunny, bear, frog and penguin. They bang on every key press, read from
-  `/dev/input`, so you must be in the `input` group.
+- **Critters:** bongo, cat, bunny, bear, frog and penguin. They bang on a keyboard on every key
+  press, read from `/dev/input`, so you must be in the `input` group; the keys where the paw lands
+  light up. (The drawn critters are split into body and paws, `tools/split_art.py`, so the
+  keyboard goes between them; it sits behind the traced bongo cat, under its lower edge.)
   - Click the cat in the bar to set them floating.
   - Drag to move; drag the corner to resize. Hover for add / dock / remove.
   - Saved in `~/.local/state/bongobar/critters.json` (Caelestia's bongo.json v2 shape).

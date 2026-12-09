@@ -2,7 +2,7 @@
 //! top-left. Drag the body to move it, drag the bottom-right corner to resize it; hovering shows
 //! add, dock and remove buttons along the top.
 
-use crate::art::{self, Paw};
+use crate::art::{self, Pose};
 use crate::bar::Ctx;
 use crate::draw::{self, Rgba};
 
@@ -49,12 +49,10 @@ pub fn hit(w: f32, h: f32, x: f32, y: f32, hovered: bool) -> Option<FHit> {
     Some(FHit::Body)
 }
 
-pub fn draw(c: &mut Ctx, kind: &str, paw: Paw, w: f32, h: f32, hover: Option<FHit>) {
+pub fn draw(c: &mut Ctx, kind: &str, pose: Pose, w: f32, h: f32, hover: Option<FHit>) {
     draw::clear(c.pm, Rgba(0, 0, 0, 0));
     let pw = (w * c.s).round() as u32;
-    if let Some(frame) = c.art.frame(kind, paw, pw) {
-        art::blit(c.pm, frame, 0, 0);
-    }
+    art::draw_critter(c.pm, c.art, c.theme, kind, pose, 0, 0, pw);
     let Some(hover) = hover else { return };
     let t = c.theme;
     for (what, cx, cy, r) in buttons(w) {

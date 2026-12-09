@@ -82,6 +82,9 @@ show_percent = true
 [critters]
 bar_size = 38           # width of a critter docked in the bar
 show_wpm = true
+keyboard = true         # a keyboard to bang on; the key under the paw lights up
+# keyboard_colour = "#3a3a3c"
+# key_lit = "#fc9aa4"   # the pink of the bongo cat's paw pads
 
 [notifications]
 position = "right"      # or "left": where toasts and the panel appear

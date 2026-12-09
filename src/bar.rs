@@ -26,6 +26,8 @@ pub struct Model {
     /// Kinds of the critters sitting in the bar, in order
     pub docked: Vec<String>,
     pub paw: crate::art::Paw,
+    /// Counts key presses, for which keys light
+    pub stroke: u32,
     pub wpm: u32,
 }
 
@@ -343,9 +345,8 @@ fn critters(c: &mut Ctx, m: &Model, hover: Option<Hit>, x: f32, hits: &mut Hits)
         let pw = (size * s).round() as u32;
         let ph = size * crate::art::ASPECT;
         for kind in &m.docked {
-            if let Some(frame) = c.art.frame(kind, m.paw, pw) {
-                crate::art::blit(c.pm, frame, (cx * s).round() as i32, ((h - ph) / 2.0 * s).round() as i32);
-            }
+            let pose = crate::art::Pose { paw: m.paw, stroke: m.stroke };
+            crate::art::draw_critter(c.pm, c.art, t, kind, pose, (cx * s).round() as i32, ((h - ph) / 2.0 * s).round() as i32, pw);
             cx += size + 2.0;
         }
     } else {
@@ -702,10 +703,9 @@ fn critters_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y: f32) -> f32 {
     let mut cy = y + 5.0;
     let s = c.s;
     for kind in &m.docked {
-        if !c.dry
-            && let Some(frame) = c.art.frame(kind, m.paw, (size * s).round() as u32)
-        {
-            crate::art::blit(c.pm, frame, ((w - size) / 2.0 * s).round() as i32, (cy * s).round() as i32);
+        if !c.dry {
+            let pose = crate::art::Pose { paw: m.paw, stroke: m.stroke };
+            crate::art::draw_critter(c.pm, c.art, t, kind, pose, ((w - size) / 2.0 * s).round() as i32, (cy * s).round() as i32, (size * s).round() as u32);
         }
         cy += ch + 2.0;
     }

@@ -18,24 +18,39 @@ pub enum Paw {
     Right,
 }
 
-fn source(kind: &str, paw: Paw) -> &'static [u8] {
+/// A critter is drawn in two layers with the keyboard between them: the body, then the paws.
+/// The bongo cat is traced as whole outlines, so it has no body layer: its keyboard goes behind
+/// it, under its lower edge, and the frame is the front layer.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Layer {
+    Body,
+    Front(Paw),
+}
+
+fn source(kind: &str, layer: Layer) -> Option<&'static [u8]> {
     macro_rules! art {
         ($k:literal) => {
-            match paw {
-                Paw::Rest => include_bytes!(concat!("../assets/critters/", $k, "-rest.svg")).as_slice(),
-                Paw::Left => include_bytes!(concat!("../assets/critters/", $k, "-left.svg")).as_slice(),
-                Paw::Right => include_bytes!(concat!("../assets/critters/", $k, "-right.svg")).as_slice(),
+            match layer {
+                Layer::Body => include_bytes!(concat!("../assets/critters/", $k, "-body.svg")).as_slice(),
+                Layer::Front(Paw::Rest) => include_bytes!(concat!("../assets/critters/", $k, "-paws-rest.svg")).as_slice(),
+                Layer::Front(Paw::Left) => include_bytes!(concat!("../assets/critters/", $k, "-paws-left.svg")).as_slice(),
+                Layer::Front(Paw::Right) => include_bytes!(concat!("../assets/critters/", $k, "-paws-right.svg")).as_slice(),
             }
         };
     }
-    match kind {
+    Some(match kind {
         "cat" => art!("cat"),
         "bunny" => art!("bunny"),
         "bear" => art!("bear"),
         "frog" => art!("frog"),
         "penguin" => art!("penguin"),
-        _ => art!("bongo"),
-    }
+        _ => match layer {
+            Layer::Body => return None,
+            Layer::Front(Paw::Rest) => include_bytes!("../assets/critters/bongo-rest.svg").as_slice(),
+            Layer::Front(Paw::Left) => include_bytes!("../assets/critters/bongo-left.svg").as_slice(),
+            Layer::Front(Paw::Right) => include_bytes!("../assets/critters/bongo-right.svg").as_slice(),
+        },
+    })
 }
 
 /// Every frame is 200x126, so the size is just the width.
@@ -57,8 +72,8 @@ type IconKey = (IconSrc, u32, Option<(u8, u8, u8, u8)>);
 
 #[derive(Default)]
 pub struct Art {
-    trees: HashMap<(&'static str, Paw), usvg::Tree>,
-    frames: HashMap<(&'static str, Paw, u32), Pixmap>,
+    trees: HashMap<(&'static str, Layer), usvg::Tree>,
+    frames: HashMap<(&'static str, Layer, u32), Pixmap>,
     icons: HashMap<IconKey, Option<Pixmap>>,
     /// A second font for text workspace icons (a Nerd Font, say), when the config names one
     pub icon_font: Option<crate::draw::Text>,
@@ -73,15 +88,14 @@ impl Art {
         Art { icon_font, ..Default::default() }
     }
 
-    /// The frame at `width` physical pixels.
-    pub fn frame(&mut self, kind: &str, paw: Paw, width: u32) -> Option<&Pixmap> {
-        let kind = kind_key(kind);
-        let key = (kind, paw, width);
+    /// One layer of a critter at `width` physical pixels.
+    fn layer(&mut self, kind: &'static str, layer: Layer, width: u32) -> Option<&Pixmap> {
+        let key = (kind, layer, width);
         if !self.frames.contains_key(&key) {
-            let tree = match self.trees.entry((kind, paw)) {
+            let tree = match self.trees.entry((kind, layer)) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let t = usvg::Tree::from_data(source(kind, paw), &usvg::Options::default(), &Default::default()).ok()?;
+                    let t = usvg::Tree::from_data(source(kind, layer)?, &usvg::Options::default(), &Default::default()).ok()?;
                     e.insert(t)
                 }
             };
@@ -117,6 +131,35 @@ impl Art {
     /// Drops rasterised frames of sizes no longer in use (after a resize).
     pub fn forget_sizes_except(&mut self, keep: &[u32]) {
         self.frames.retain(|(_, _, w), _| keep.contains(w));
+    }
+}
+
+/// Everything that changes a critter's look from press to press
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pose {
+    pub paw: Paw,
+    /// Counts key presses, to pick which keys light
+    pub stroke: u32,
+}
+
+/// Draws a critter `width` physical pixels wide with its top-left at (x, y): body, keyboard (if
+/// the theme has one), paws.
+pub fn draw_critter(dst: &mut Pixmap, art: &mut Art, t: &crate::theme::Theme, kind: &str, pose: Pose, x: i32, y: i32, width: u32) {
+    let kind = kind_key(kind);
+    if let Some(body) = art.layer(kind, Layer::Body, width) {
+        blit(dst, body, x, y);
+    }
+    if t.keyboard {
+        let col = crate::keyboard::Colours {
+            slab: t.keyboard_slab,
+            keys: crate::keyboard::shade(t.keyboard_slab, 1.35),
+            lit: t.key_lit,
+            outline: Rgba::hex(0x111111),
+        };
+        crate::keyboard::draw(dst, kind, pose.paw, pose.stroke, x as f32, y as f32, width as f32, &col);
+    }
+    if let Some(front) = art.layer(kind, Layer::Front(pose.paw), width) {
+        blit(dst, front, x, y);
     }
 }
 
@@ -161,4 +204,22 @@ fn tinted(pm: &Pixmap, c: Rgba) -> Pixmap {
         *px = PremultipliedColorU8::from_rgba(m(c.0), m(c.1), m(c.2), a as u8).unwrap_or(*px);
     }
     out
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+
+    /// Every critter has its layers: a body (but the traced bongo cat) and a front per paw
+    #[test]
+    fn every_layer_loads() {
+        let mut art = Art::new(None);
+        for kind in KINDS {
+            assert_eq!(art.layer(kind, Layer::Body, 100).is_some(), kind != "bongo", "{kind} body");
+            for paw in [Paw::Rest, Paw::Left, Paw::Right] {
+                let pm = art.layer(kind, Layer::Front(paw), 100).unwrap_or_else(|| panic!("{kind} {paw:?}"));
+                assert_eq!((pm.width(), pm.height()), (100, 63));
+            }
+        }
+    }
 }

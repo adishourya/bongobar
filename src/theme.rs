@@ -310,11 +310,16 @@ struct CrittersFile {
     /// Width of a critter docked in the bar
     bar_size: f32,
     show_wpm: bool,
+    /// The keyboard the critters bang on
+    keyboard: bool,
+    keyboard_colour: Option<Colour>,
+    /// The key a paw is pressing
+    key_lit: Option<Colour>,
 }
 
 impl Default for CrittersFile {
     fn default() -> Self {
-        CrittersFile { bar_size: 38.0, show_wpm: true }
+        CrittersFile { bar_size: 38.0, show_wpm: true, keyboard: true, keyboard_colour: None, key_lit: None }
     }
 }
 
@@ -392,6 +397,9 @@ pub struct Theme {
     pub bat_percent: bool,
 
     pub critter_w: f32,
+    pub keyboard: bool,
+    pub keyboard_slab: Rgba,
+    pub key_lit: Rgba,
     pub show_wpm: bool,
 
     pub notifs_left: bool,
@@ -504,6 +512,9 @@ impl Theme {
 
             critter_w: f.critters.bar_size.clamp(16.0, 200.0),
             show_wpm: f.critters.show_wpm,
+            keyboard: f.critters.keyboard,
+            keyboard_slab: or(f.critters.keyboard_colour, Colour(Rgba::hex(0x3a3a3c))),
+            key_lit: or(f.critters.key_lit, Colour(Rgba::hex(0xfc9aa4))),
 
             notifs_left: position(&f.notifications.position, "right", "left", "notifications.position")?,
             toast_timeout: std::time::Duration::from_secs_f32(f.notifications.timeout.clamp(0.5, 3600.0)),

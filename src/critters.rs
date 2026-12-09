@@ -35,6 +35,8 @@ struct Store {
 pub struct Critters {
     pub list: Vec<Companion>,
     pub paw: Paw,
+    /// Counts key presses, for which keys light
+    pub stroke: u32,
     flip: bool,
     pub paw_until: Instant,
     pub wpm: u32,
@@ -62,7 +64,7 @@ impl Critters {
             .or_else(|| read_store(&state_dir().join("caelestia/bongo.json")).filter(|l| !l.is_empty()))
             .unwrap_or_else(|| vec![Companion { id: "c1".into(), kind: "bongo".into(), x: -1.0, y: -1.0, size: DEFAULT_SIZE, docked: true }]);
         let next_id = list.len() as u64 + 1;
-        Critters { list, paw: Paw::Rest, flip: false, paw_until: Instant::now(), wpm: 0, next_id }
+        Critters { list, paw: Paw::Rest, stroke: 0, flip: false, paw_until: Instant::now(), wpm: 0, next_id }
     }
 
     pub fn save(&self) {
@@ -82,6 +84,7 @@ impl Critters {
     /// A key went down: the other paw hits the desk.
     pub fn press(&mut self) {
         self.flip = !self.flip;
+        self.stroke = self.stroke.wrapping_add(1);
         self.paw = if self.flip { Paw::Left } else { Paw::Right };
         self.paw_until = Instant::now() + PAW_DOWN;
     }
@@ -146,7 +149,7 @@ mod tests {
 
     #[test]
     fn paws_alternate_and_settle() {
-        let mut c = Critters { list: vec![], paw: Paw::Rest, flip: false, paw_until: Instant::now(), wpm: 0, next_id: 1 };
+        let mut c = Critters { list: vec![], paw: Paw::Rest, stroke: 0, flip: false, paw_until: Instant::now(), wpm: 0, next_id: 1 };
         c.press();
         let first = c.paw;
         c.press();
@@ -158,7 +161,7 @@ mod tests {
 
     #[test]
     fn toggle_and_ids() {
-        let mut c = Critters { list: vec![], paw: Paw::Rest, flip: false, paw_until: Instant::now(), wpm: 0, next_id: 1 };
+        let mut c = Critters { list: vec![], paw: Paw::Rest, stroke: 0, flip: false, paw_until: Instant::now(), wpm: 0, next_id: 1 };
         let a = c.add("frog", 0.0, 0.0, 10.0);
         let b = c.add("frog", 0.0, 0.0, 999.0);
         assert_ne!(a, b);

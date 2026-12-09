@@ -11,6 +11,7 @@ mod draw;
 mod float;
 mod hypr;
 mod ipc;
+mod keyboard;
 mod keys;
 mod notifs;
 mod panel;
@@ -418,13 +419,15 @@ impl App {
     /// Copies what the bar shows of the critters into the model
     fn sync_critters(&mut self) {
         self.floaters_dirty = true;
-        if self.critters.paw != self.model.paw {
+        let moved = self.critters.paw != self.model.paw || self.critters.stroke != self.model.stroke;
+        if moved {
             self.floaters.iter_mut().for_each(|f| f.dirty = true);
         }
         let docked: Vec<String> = self.critters.docked().map(|c| c.kind.clone()).collect();
-        if docked != self.model.docked || self.critters.paw != self.model.paw || self.critters.wpm != self.model.wpm {
+        if docked != self.model.docked || moved || self.critters.wpm != self.model.wpm {
             self.model.docked = docked;
             self.model.paw = self.critters.paw;
+            self.model.stroke = self.critters.stroke;
             self.model.wpm = self.critters.wpm;
             self.bar_dirty = true;
         }
@@ -589,7 +592,7 @@ impl App {
             self.floaters_dirty = false;
             self.reconcile_floaters();
         }
-        let paw = self.critters.paw;
+        let pose = art::Pose { paw: self.critters.paw, stroke: self.critters.stroke };
         let mut drew = false;
         for f in self.floaters.iter_mut().filter(|f| f.dirty && f.panel.configured) {
             drew = true;
@@ -597,7 +600,7 @@ impl App {
             let (s, w, h) = (f.panel.scale(), f.panel.w as f32, f.panel.h as f32);
             let pm = f.panel.canvas();
             let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
-            float::draw(&mut ctx, &f.kind, paw, w, h, f.hover);
+            float::draw(&mut ctx, &f.kind, pose, w, h, f.hover);
             f.panel.present(&self.g.shm);
         }
         if drew {
@@ -744,6 +747,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
         dnd: false,
         docked: vec!["bongo".into()],
         paw: art::Paw::Left,
+        stroke: 3,
         wpm: 64,
     };
     let mut art = art::Art::new(icon_font(&theme));
@@ -808,6 +812,24 @@ fn snapshot(path: &str, hover: Option<&str>) {
     let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
     popup::draw_centre(&mut ctx, cw, ch, &cards, true, 0.0, Some(popup::PopHit::Clear));
     pm.save_png(path.replace(".png", "-centre.png")).expect("png");
+
+    // Every critter in its three poses, floating size and bar size, on the bar's colour
+    let big = (160.0 * s).round() as u32;
+    let small = (theme.critter_w * s).round() as u32;
+    let row_h = (big as f32 * art::ASPECT).ceil() as u32 + 8;
+    let paws = [art::Paw::Rest, art::Paw::Left, art::Paw::Right];
+    let mut pm = tiny_skia::Pixmap::new(3 * (big + 8) + 3 * (small + 8) + 8, art::KINDS.len() as u32 * row_h + 8).expect("pixmap");
+    draw::clear(&mut pm, theme.bg);
+    for (i, kind) in art::KINDS.iter().enumerate() {
+        let y = 8 + i as u32 * row_h;
+        for (j, paw) in paws.into_iter().enumerate() {
+            let pose = art::Pose { paw, stroke: 7 + j as u32 };
+            art::draw_critter(&mut pm, &mut art, &theme, kind, pose, (8 + j as u32 * (big + 8)) as i32, y as i32, big);
+            let sx = 3 * (big + 8) + 8 + j as u32 * (small + 8);
+            art::draw_critter(&mut pm, &mut art, &theme, kind, pose, sx as i32, y as i32, small);
+        }
+    }
+    pm.save_png(path.replace(".png", "-critters.png")).expect("png");
 }
 
 fn main() {
