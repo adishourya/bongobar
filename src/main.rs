@@ -105,6 +105,13 @@ pub struct App {
     cat_check: bool,
     /// Time zero for the cat's clock
     epoch: std::time::Instant,
+    /// The cat is asleep in the bar (saved, so a restart leaves it there)
+    cat_docked: bool,
+    /// Where it comes out when let out of the bar (its canvas's top-left)
+    cat_out_at: Option<(f32, f32)>,
+    /// Its breathing in the bar
+    dock_timer: Option<RegistrationToken>,
+    dock_tick: usize,
 
     exit: bool,
 }
@@ -427,11 +434,13 @@ impl App {
                 let now = self.secs();
                 match self.cat.as_mut() {
                     Some(c) => c.roamer.wake(now),
+                    None if self.cat_docked => self.undock_cat(),
                     None => return "error: the cat isn't out (cat show, or [cat] enabled)".into(),
                 }
                 self.cat_update(now);
                 self.cat_schedule(0.0);
             }
+            ["cat", "dock"] => self.dock_cat(),
             ["critter", "add", kind] => {
                 if !art::KINDS.contains(kind) {
                     return format!("error: kinds are {}", art::KINDS.join(", "));
@@ -813,6 +822,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
         paw: art::Paw::Left,
         stroke: 3,
         wpm: 64,
+        cat: Some(1),
     };
     let mut art = art::Art::new(icon_font(&theme));
     let s = 1.25_f32;
@@ -824,6 +834,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
         Some("battery") => Some(bar::Hit::Battery),
         Some("notifs") => Some(bar::Hit::Notifs),
         Some("cat") => Some(bar::Hit::Cat),
+        Some("pet") => Some(bar::Hit::Pet),
         Some(ws) => ws.parse().ok().map(bar::Hit::Workspace),
         None => None,
     };
@@ -896,7 +907,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
     pm.save_png(path.replace(".png", "-critters.png")).expect("png");
 
     // The roaming cat: its four acts, frame by frame, each also facing left
-    let sprites = roamer::Sprites::new((130.0 * s).round() as u32);
+    let mut sprites = roamer::Sprites::new((130.0 * s).round() as u32);
     let (cw, ch) = (sprites.width(), (sprites.width() as f32 * roamer::CANVAS.1 / roamer::CANVAS.0).round() as u32);
     let acts = [roamer::Act::Sleep, roamer::Act::Run, roamer::Act::Pet, roamer::Act::Play];
     let mut pm = tiny_skia::Pixmap::new(6 * cw, 4 * ch).expect("pixmap");
@@ -904,7 +915,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
     for (r, act) in acts.into_iter().enumerate() {
         for i in 0..6 {
             let mut cell = tiny_skia::Pixmap::new(cw, ch).expect("pixmap");
-            sprites.draw(&mut cell, act, i.min(4), i == 5);
+            sprites.draw(&mut cell, act, i.min(4), i == 5, 0, 0);
             pm.draw_pixmap((i as u32 * cw) as i32, (r as u32 * ch) as i32, cell.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
         }
     }
@@ -1006,6 +1017,10 @@ fn main() {
         cat_hidden: false,
         cat_check: true,
         epoch: std::time::Instant::now(),
+        cat_docked: cat_docked_saved(),
+        cat_out_at: None,
+        dock_timer: None,
+        dock_tick: 0,
         exit: false,
     };
     if let Ok(mut st) = app.notifs.lock() {
@@ -1293,6 +1308,7 @@ impl App {
                     self.sync_critters();
                 }
                 Some(bar::Hit::Notifs) => self.open_centre(self.centre.is_none()),
+                Some(bar::Hit::Pet) => self.undock_cat(),
                 _ => {}
             },
             PointerEventKind::Press { button: BTN_RIGHT | BTN_MIDDLE, .. } if hover == Some(bar::Hit::Notifs) => self.toggle_dnd(),
@@ -1472,7 +1488,33 @@ impl App {
 
     /// Lets the cat out, takes it away, or brings it in line with the settings
     fn reconcile_cat(&mut self) {
-        if !self.theme.cat_enabled || self.cat_hidden {
+        let docked = self.theme.cat_enabled && self.cat_docked;
+        if docked != self.model.cat.is_some() {
+            self.model.cat = docked.then_some(0);
+            self.bar_dirty = true;
+        }
+        match (docked, self.dock_timer.is_some()) {
+            (true, false) => {
+                // it breathes: the sleeping frames, slowly
+                self.dock_timer = self
+                    .handle
+                    .insert_source(Timer::from_duration(DOCK_BREATH), |_, _, app| {
+                        const SEQ: [usize; 8] = [0, 1, 2, 3, 4, 3, 2, 1];
+                        app.dock_tick += 1;
+                        app.model.cat = Some(SEQ[app.dock_tick % SEQ.len()]);
+                        app.bar_dirty = true;
+                        TimeoutAction::ToDuration(DOCK_BREATH)
+                    })
+                    .ok();
+            }
+            (false, true) => {
+                if let Some(t) = self.dock_timer.take() {
+                    self.handle.remove(t);
+                }
+            }
+            _ => {}
+        }
+        if !self.theme.cat_enabled || self.cat_hidden || self.cat_docked {
             if let Some(t) = self.cat.take().and_then(|c| c.timer) {
                 self.handle.remove(t);
             }
@@ -1495,7 +1537,12 @@ impl App {
         }
         let now = self.secs();
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7);
-        let roamer = roamer::Roamer::new(cfg, area, now, seed);
+        let mut roamer = roamer::Roamer::new(cfg, area, now, seed);
+        if let Some(p) = self.cat_out_at.take() {
+            // let out of the bar: it comes out where it slept, wide awake
+            roamer.place(p);
+            roamer.wake(now);
+        }
         let at = (roamer.pos.0.round() as i32, roamer.pos.1.round() as i32);
         let mut panel = Panel::new_on(
             &self.g,
@@ -1554,6 +1601,14 @@ impl App {
         let dt = (now - c.last).clamp(0.0, 0.25);
         c.last = now;
         let next = c.roamer.tick(now, dt, pointer);
+        if c.roamer.home {
+            // it's at the bar: in it goes. This timer ends here; the surface goes on the next pass.
+            c.timer = None;
+            self.cat_docked = true;
+            save_cat_docked(true);
+            self.cat_check = true;
+            return None;
+        }
         self.cat_update(now);
         Some(next)
     }
@@ -1580,7 +1635,7 @@ impl App {
         if c.sprites.as_ref().is_none_or(|s| s.width() != pw) {
             c.sprites = Some(roamer::Sprites::new(pw));
         }
-        let Some(sprites) = c.sprites.as_ref() else { return };
+        let Some(sprites) = c.sprites.as_mut() else { return };
         let (act, frame, left) = c.shown.unwrap_or((roamer::Act::Sleep, 0, false));
         // the pointer goes to the cat only where the cat is; around it, to the windows under it
         if c.region != Some((act, left, pw)) {
@@ -1592,7 +1647,7 @@ impl App {
         }
         let pm = c.panel.canvas();
         draw::clear(pm, draw::Rgba(0, 0, 0, 0));
-        sprites.draw(pm, act, frame, left);
+        sprites.draw(pm, act, frame, left, 0, 0);
         c.panel.present(&self.g.shm);
     }
 
@@ -1620,11 +1675,86 @@ impl App {
                 c.roamer.poked(now);
                 kick = true;
             }
+            PointerEventKind::Press { button: BTN_RIGHT, .. } => {
+                self.dock_cat();
+                return;
+            }
             _ => {}
         }
         if kick {
             self.cat_update(now);
             self.cat_schedule(0.0);
         }
+    }
+}
+
+const DOCK_BREATH: std::time::Duration = std::time::Duration::from_millis(700);
+
+fn cat_state_path() -> std::path::PathBuf {
+    critters::state_dir().join("bongobar/cat.json")
+}
+
+/// Whether the cat was asleep in the bar when bongobar last stopped
+fn cat_docked_saved() -> bool {
+    std::fs::read_to_string(cat_state_path()).is_ok_and(|s| s.contains("\"docked\":true"))
+}
+
+fn save_cat_docked(docked: bool) {
+    let p = cat_state_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(p, format!("{{\"docked\":{docked}}}\n"));
+}
+
+impl App {
+    /// Where the cat's canvas goes to be at the bar, `along` it (logical), on its output
+    fn cat_at_bar(&self, along: f32) -> Option<(f32, f32)> {
+        let (_, _, (ow, oh)) = self.cat_output()?;
+        let cfg = self.theme.cat;
+        let (w, h) = (cfg.size, cfg.height());
+        Some(match self.theme.edge {
+            theme::Edge::Top => (along - w / 2.0, 0.0),
+            theme::Edge::Bottom => (along - w / 2.0, oh as f32 - h),
+            theme::Edge::Left => (0.0, along - h / 2.0),
+            theme::Edge::Right => (ow as f32 - w, along - h / 2.0),
+        })
+    }
+
+    /// Sends the cat home: it runs to the bar, beside the critters, and goes to sleep in it
+    fn dock_cat(&mut self) {
+        if self.cat_docked {
+            return;
+        }
+        let len = if self.theme.vertical() { self.bar.h } else { self.bar.w } as f32;
+        let along = self.bar_hits.span(bar::Hit::Cat).map(|(_, b)| b + 30.0).unwrap_or(len - self.theme.padding - 60.0);
+        let spot = self.cat_at_bar(along);
+        let now = self.secs();
+        match (self.cat.as_mut(), spot) {
+            (Some(c), Some(spot)) => {
+                c.roamer.go_home(now, spot);
+                self.cat_update(now);
+                self.cat_schedule(0.0);
+            }
+            // not out (hidden, say): straight in
+            _ => {
+                self.cat_docked = true;
+                save_cat_docked(true);
+                self.cat_check = true;
+            }
+        }
+    }
+
+    /// Lets the cat out of the bar: it jumps out where it slept and comes for the pointer
+    fn undock_cat(&mut self) {
+        if !self.cat_docked {
+            return;
+        }
+        let along = self.bar_hits.span(bar::Hit::Pet).map(|(a, b)| (a + b) / 2.0);
+        self.cat_out_at = along.and_then(|a| self.cat_at_bar(a));
+        self.cat_docked = false;
+        self.cat_hidden = false;
+        save_cat_docked(false);
+        self.cat_check = true;
     }
 }

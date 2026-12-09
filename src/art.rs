@@ -77,6 +77,8 @@ pub struct Art {
     icons: HashMap<IconKey, Option<Pixmap>>,
     /// A second font for text workspace icons (a Nerd Font, say), when the config names one
     pub icon_font: Option<crate::draw::Text>,
+    /// The roaming cat's frames at the size it sleeps in the bar
+    cat: Option<crate::roamer::Sprites>,
 }
 
 fn kind_key(kind: &str) -> &'static str {
@@ -121,6 +123,14 @@ impl Art {
             self.icons.insert(key.clone(), pm);
         }
         self.icons.get(&key).and_then(Option::as_ref)
+    }
+
+    /// The roaming cat's frames, `width` physical pixels across its canvas
+    pub fn cat(&mut self, width: u32) -> &mut crate::roamer::Sprites {
+        if self.cat.as_ref().is_none_or(|c| c.width() != width) {
+            self.cat = Some(crate::roamer::Sprites::new(width));
+        }
+        self.cat.as_mut().expect("just made")
     }
 
     /// After the config changes: icons are drawn again from their files

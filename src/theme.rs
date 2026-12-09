@@ -132,6 +132,9 @@ pub enum Module {
     Wifi,
     Battery,
     Notifications,
+    /// The roaming cat asleep in the bar: placed after the critters (or at the end) while it is
+    /// docked, never named in [layout]
+    DockedCat,
 }
 
 impl Module {

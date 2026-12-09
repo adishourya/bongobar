@@ -53,61 +53,74 @@ static FRAMES: [[&[u8]; 5]; 4] = {
     [row!("sleep"), row!("run"), row!("pet"), row!("play")]
 };
 
-/// The frames at one size: decoded and scaled once, so drawing is a copy
+/// The frames at one size. Only the act on screen is kept: a row is decoded and scaled when the
+/// cat takes it up (a few milliseconds), and the row before is let go.
 pub struct Sprites {
     width: u32,
-    frames: Vec<Vec<Pixmap>>,
-    /// Per row: the opaque part of all its frames, (x0, y0, x1, y1) in canvas pixels
-    boxes: [(f32, f32, f32, f32); 4],
+    height: u32,
+    /// The act whose frames are held, and those frames
+    held: Option<(Act, Vec<Pixmap>)>,
+    /// Per row, once seen: the opaque part of all its frames, (x0, y0, x1, y1) in canvas pixels
+    boxes: [Option<(f32, f32, f32, f32)>; 4],
 }
 
 impl Sprites {
-    /// The frames scaled to `width` physical pixels across the canvas
+    /// Frames `width` physical pixels across the canvas
     pub fn new(width: u32) -> Self {
-        let k = width as f32 / CANVAS.0;
-        let height = (CANVAS.1 * k).round() as u32;
-        let mut boxes = [(CANVAS.0, CANVAS.1, 0.0_f32, 0.0_f32); 4];
-        let frames = FRAMES
-            .iter()
-            .enumerate()
-            .map(|(r, row)| {
-                row.iter()
-                    .filter_map(|png| {
-                        let src = Pixmap::decode_png(png).ok()?;
-                        let b = &mut boxes[r];
-                        if let Some((x0, y0, x1, y1)) = opaque_box(&src) {
-                            *b = (b.0.min(x0), b.1.min(y0), b.2.max(x1), b.3.max(y1));
-                        }
-                        let mut pm = Pixmap::new(width.max(1), height.max(1))?;
-                        let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() };
-                        pm.draw_pixmap(0, 0, src.as_ref(), &paint, Transform::from_scale(k, k), None);
-                        Some(pm)
-                    })
-                    .collect()
-            })
-            .collect();
-        Sprites { width, frames, boxes }
+        let height = (CANVAS.1 * width as f32 / CANVAS.0).round() as u32;
+        Sprites { width: width.max(1), height: height.max(1), held: None, boxes: [None; 4] }
     }
 
     pub fn width(&self) -> u32 {
         self.width
     }
 
-    /// Draws a frame at the top-left of `dst`, mirrored when facing left
-    pub fn draw(&self, dst: &mut Pixmap, act: Act, i: usize, left: bool) {
-        let Some(frame) = self.frames.get(act.row()).and_then(|r| r.get(i % r.len().max(1))) else { return };
-        let tf = if left { Transform::from_row(-1.0, 0.0, 0.0, 1.0, frame.width() as f32, 0.0) } else { Transform::identity() };
+    fn row(&mut self, act: Act) -> &[Pixmap] {
+        if self.held.as_ref().is_none_or(|(a, _)| *a != act) {
+            let k = self.width as f32 / CANVAS.0;
+            let mut bbox: Option<(f32, f32, f32, f32)> = None;
+            let frames = FRAMES[act.row()]
+                .iter()
+                .filter_map(|png| {
+                    let src = Pixmap::decode_png(png).ok()?;
+                    if let Some((x0, y0, x1, y1)) = opaque_box(&src) {
+                        bbox = Some(bbox.map_or((x0, y0, x1, y1), |b| (b.0.min(x0), b.1.min(y0), b.2.max(x1), b.3.max(y1))));
+                    }
+                    let mut pm = Pixmap::new(self.width, self.height)?;
+                    let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() };
+                    pm.draw_pixmap(0, 0, src.as_ref(), &paint, Transform::from_scale(k, k), None);
+                    Some(pm)
+                })
+                .collect();
+            self.boxes[act.row()] = bbox;
+            self.held = Some((act, frames));
+        }
+        self.held.as_ref().map(|(_, f)| f.as_slice()).unwrap_or_default()
+    }
+
+    /// Draws a frame with the canvas's top-left at (x, y) on `dst`, mirrored when facing left
+    pub fn draw(&mut self, dst: &mut Pixmap, act: Act, i: usize, left: bool, x: i32, y: i32) {
+        let row = self.row(act);
+        let Some(frame) = row.get(i % row.len().max(1)) else { return };
+        let w = frame.width() as f32;
+        let tf = if left { Transform::from_row(-1.0, 0.0, 0.0, 1.0, x as f32 + w, y as f32) } else { Transform::from_translate(x as f32, y as f32) };
         dst.draw_pixmap(0, 0, frame.as_ref(), &PixmapPaint::default(), tf, None);
     }
 
     /// Where the cat is in its canvas for an act, as a fraction of the canvas (x0, y0, x1, y1),
     /// mirrored when facing left: the part that takes the pointer
-    pub fn body(&self, act: Act, left: bool) -> (f32, f32, f32, f32) {
-        let (x0, y0, x1, y1) = self.boxes[act.row()];
+    pub fn body(&mut self, act: Act, left: bool) -> (f32, f32, f32, f32) {
+        if self.boxes[act.row()].is_none() {
+            self.row(act);
+        }
+        let (x0, y0, x1, y1) = self.boxes[act.row()].unwrap_or((0.0, 0.0, CANVAS.0, CANVAS.1));
         let (x0, x1) = if left { (CANVAS.0 - x1, CANVAS.0 - x0) } else { (x0, x1) };
         (x0 / CANVAS.0, y0 / CANVAS.1, x1 / CANVAS.0, y1 / CANVAS.1)
     }
 }
+
+/// Where the sleeping cat is in its canvas (canvas pixels): for fitting it into the bar
+pub const SLEEP_BOX: (f32, f32, f32, f32) = (35.0, 82.0, 225.0, 204.0);
 
 fn opaque_box(pm: &Pixmap) -> Option<(f32, f32, f32, f32)> {
     let (w, h) = (pm.width() as usize, pm.height() as usize);
@@ -152,6 +165,8 @@ impl Cfg {
 enum Goal {
     Spot(f32, f32),
     Pointer,
+    /// Back to the bar, to sleep there
+    Home(f32, f32),
 }
 
 /// How long it keeps at it once awake before it naps again, wherever it is
@@ -177,6 +192,8 @@ pub struct Roamer {
     pet_until: f64,
     /// What it goes back to after being petted
     resume: Act,
+    /// It has run home to the bar: whoever shows it should now put it there
+    pub home: bool,
     rng: u64,
 }
 
@@ -197,6 +214,7 @@ impl Roamer {
             play_until: now,
             pet_until: now,
             resume: Act::Sleep,
+            home: false,
             rng: seed | 1,
         };
         r.pos = r.clamp(pos);
@@ -261,8 +279,27 @@ impl Roamer {
         }
     }
 
+    /// Starts with its canvas at `pos` (out of the bar, say) instead of the bottom-right
+    pub fn place(&mut self, pos: (f32, f32)) {
+        self.pos = self.clamp(pos);
+    }
+
+    /// Runs home to the bar, its canvas going to `spot`; `home` is set on arrival
+    pub fn go_home(&mut self, now: f64, spot: (f32, f32)) {
+        self.goal = Goal::Home(spot.0, spot.1);
+        self.awake_since = now;
+        self.set(Act::Run, now);
+    }
+
+    fn going_home(&self) -> bool {
+        matches!(self.goal, Goal::Home(..)) && self.act == Act::Run
+    }
+
     /// The pointer moved back and forth over it
     pub fn rubbed(&mut self, now: f64) {
+        if self.going_home() {
+            return;
+        }
         if self.act != Act::Pet {
             self.resume = if self.act == Act::Run { Act::Play } else { self.act };
             self.set(Act::Pet, now);
@@ -272,7 +309,7 @@ impl Roamer {
 
     /// Clicked: it wakes and comes for the pointer
     pub fn poked(&mut self, now: f64) {
-        if matches!(self.act, Act::Sleep | Act::Pet) {
+        if matches!(self.act, Act::Sleep | Act::Pet) && !self.home {
             self.awake_since = now;
             self.goal = Goal::Pointer;
             self.set(Act::Run, now);
@@ -319,12 +356,12 @@ impl Roamer {
                 1.0 / PET_FPS
             }
             Act::Run => {
-                if now - self.awake_since > AWAKE_FOR {
+                if now - self.awake_since > AWAKE_FOR && !self.going_home() {
                     self.sleep(now);
                     return 1.0 / SLEEP_FPS;
                 }
                 let target = match self.goal {
-                    Goal::Spot(x, y) => self.clamp((x, y)),
+                    Goal::Spot(x, y) | Goal::Home(x, y) => self.clamp((x, y)),
                     Goal::Pointer => match pointer {
                         Some(p) => self.reach(p).0,
                         None => {
@@ -339,6 +376,11 @@ impl Roamer {
                 if dist <= step.max(2.0) {
                     self.pos = target;
                     match (self.goal, pointer) {
+                        (Goal::Home(..), _) => {
+                            self.home = true;
+                            self.set(Act::Sleep, now);
+                            return 1.0;
+                        }
                         (Goal::Pointer, Some(p)) => {
                             self.left = self.reach(p).1;
                             self.play_until = now + 4.0 + 6.0 * self.rand() as f64;
@@ -497,6 +539,22 @@ mod tests {
     }
 
     #[test]
+    fn runs_home_whatever_the_pointer_does() {
+        let mut c = cat(1.0);
+        c.poked(0.0);
+        c.go_home(0.0, (900.0, 1200.0));
+        // it doesn't stop for petting, the pointer leaving, or getting tired
+        c.rubbed(0.1);
+        assert_eq!(c.act, Act::Run);
+        run(&mut c, 0.1, 60.0, None);
+        assert!(c.home);
+        assert_eq!(c.act, Act::Sleep);
+        assert_eq!(c.pos.1 + c.cfg.height(), AREA.3, "against the bar's edge");
+        c.poked(61.0);
+        assert_eq!(c.act, Act::Sleep, "it's gone in: nothing wakes it here");
+    }
+
+    #[test]
     fn frames_stay_in_range() {
         let mut c = cat(1.0);
         for act in [Act::Sleep, Act::Run, Act::Play, Act::Pet] {
@@ -509,9 +567,17 @@ mod tests {
 
     #[test]
     fn sprites_load_and_scale() {
-        let s = Sprites::new(130);
-        assert_eq!(s.frames.iter().map(Vec::len).collect::<Vec<_>>(), vec![5; 4]);
-        assert_eq!((s.frames[0][0].width(), s.frames[0][0].height()), (130, 105));
+        let mut s = Sprites::new(130);
+        for act in [Act::Sleep, Act::Run, Act::Pet, Act::Play] {
+            let row = s.row(act);
+            assert_eq!(row.len(), 5);
+            assert_eq!((row[0].width(), row[0].height()), (130, 105));
+        }
+        // the sleeping cat's box, used to fit it into the bar
+        let (x0, y0, x1, y1) = s.body(Act::Sleep, false);
+        let b = SLEEP_BOX;
+        assert!((x0 * CANVAS.0 - b.0).abs() <= 1.0 && (y0 * CANVAS.1 - b.1).abs() <= 1.0);
+        assert!((x1 * CANVAS.0 - b.2).abs() <= 1.0 && (y1 * CANVAS.1 - b.3).abs() <= 1.0);
         let (x0, _, x1, _) = s.body(Act::Play, false);
         assert!(x1 * CANVAS.0 < PAW.0, "the pointer sits past the cat");
         let (l0, _, l1, _) = s.body(Act::Play, true);

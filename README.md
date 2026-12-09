@@ -25,7 +25,9 @@ GPU driver. Rust, one event loop, pure-Rust dependencies.
 
 - **The cat:** an orange tabby that lives over your windows (under fullscreen ones). It naps, wakes
   to run after the pointer (or off somewhere), bats at the pointer once it catches up, and is
-  petted when you rub the pointer over it; click it to wake it. Clicks around it reach the window
+  petted when you rub the pointer over it; click it to wake it. Right-click it and it runs to the
+  bar and sleeps there, after the critters; click it in the bar to let it out (saved across
+  restarts). Clicks around it reach the window
   under it. While it sleeps nothing polls; awake, it asks Hyprland where the pointer is. `[cat]`
   in the config; its frames are `assets/roamer/`, cut from a sprite sheet by
   `tools/prep_roamer.py`.
@@ -36,7 +38,7 @@ bongobar ipc panel [open|close]
 bongobar ipc dnd | clear
 bongobar ipc critters [dock|float|toggle]
 bongobar ipc critter add <kind>
-bongobar ipc cat [show|hide|toggle|wake]
+bongobar ipc cat [show|hide|toggle|wake|dock]
 bongobar --snapshot out.png [clock|wifi|battery|notifs|cat|<workspace>]
                              draw the bar and the popups to PNGs, without Wayland
 ```

@@ -96,7 +96,8 @@ centre_width = 380
 [cat]
 # An orange cat that lives over your windows: it naps, wakes to run after the pointer (or off
 # somewhere), bats at the pointer once it catches up, and is petted when you rub the pointer
-# over it. Click it to wake it. `bongobar ipc cat hide|show|toggle|wake`.
+# over it. Click it to wake it; right-click it and it goes to sleep in the bar (click it there to
+# let it out). `bongobar ipc cat hide|show|toggle|wake|dock`.
 enabled = true
 size = 130              # width of its picture
 speed = 260             # running, pixels a second

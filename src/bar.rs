@@ -29,6 +29,8 @@ pub struct Model {
     /// Counts key presses, for which keys light
     pub stroke: u32,
     pub wpm: u32,
+    /// The roaming cat asleep in the bar, and its frame; None while it's out
+    pub cat: Option<usize>,
 }
 
 /// Clickable parts of the bar, in logical coordinates, filled in by the last draw.
@@ -48,6 +50,8 @@ pub enum Hit {
     Wifi,
     Battery,
     Notifs,
+    /// The roaming cat, asleep in the bar
+    Pet,
 }
 
 impl Hits {
@@ -155,6 +159,19 @@ impl Ctx<'_> {
     }
 }
 
+/// The items of each section: the layout's, with the docked cat after the critters (or, with no
+/// critters in the layout, at the end of the right section)
+fn sections(t: &Theme, m: &Model) -> [(Vec<Module>, Side); 3] {
+    let mut out = [(t.left.clone(), Side::Left), (t.centre.clone(), Side::Centre), (t.right.clone(), Side::Right)];
+    if m.cat.is_some() {
+        match out.iter_mut().find_map(|(mods, _)| mods.iter().position(|md| *md == Module::Critters).map(|i| (mods, i))) {
+            Some((mods, i)) => mods.insert(i + 1, Module::DockedCat),
+            None => out[2].0.push(Module::DockedCat),
+        }
+    }
+    out
+}
+
 /// Draws the bar; `len` is its length (its width, or its height when vertical)
 pub fn draw(c: &mut Ctx, len: f32, m: &Model, hover: Option<Hit>) -> Hits {
     if c.theme.vertical() {
@@ -166,9 +183,8 @@ pub fn draw(c: &mut Ctx, len: f32, m: &Model, hover: Option<Hit>) -> Hits {
     let mut hits = Hits::default();
 
     // Measure each section, then place and draw it
-    let sections = [(&t.left, Side::Left), (&t.centre, Side::Centre), (&t.right, Side::Right)];
     let mut placed: Vec<(Module, Side, f32, f32)> = Vec::new();
-    for (mods, side) in sections {
+    for (mods, side) in sections(t, m) {
         let mut scratch = Hits::default();
         c.dry = true;
         let widths: Vec<f32> = mods.iter().map(|md| item(c, *md, m, hover, 0.0, &mut scratch)).collect();
@@ -198,6 +214,7 @@ pub fn draw(c: &mut Ctx, len: f32, m: &Model, hover: Option<Hit>) -> Hits {
             Some(Hit::Battery) => Module::Battery,
             Some(Hit::Cat) => Module::Critters,
             Some(Hit::Notifs) => Module::Notifications,
+            Some(Hit::Pet) => Module::DockedCat,
             _ => return hits,
         };
         if let Some(&(_, side, x0, x1)) = placed.iter().find(|p| p.0 == module) {
@@ -232,6 +249,7 @@ fn item(c: &mut Ctx, md: Module, m: &Model, hover: Option<Hit>, x: f32, hits: &m
         Module::Wifi => wifi_item(c, m, hover, x, hits),
         Module::Battery => battery_item(c, m, hover, x, hits),
         Module::Notifications => notifications(c, m, hover, x, hits),
+        Module::DockedCat => docked_cat(c, m, hover, x, hits),
     }
 }
 
@@ -255,6 +273,7 @@ pub fn detail(t: &Theme, m: &Model, hover: Option<Hit>) -> Option<String> {
             if t.bat_percent { state.to_string() } else { format!("{state} · {}%", b.percent) }
         }),
         Some(Hit::Cat) => Some(if m.docked.is_empty() { "Click to dock the critters".to_string() } else { "Click to set them floating".to_string() }),
+        Some(Hit::Pet) => Some("Asleep · click to let it out".to_string()),
         Some(Hit::Notifs) => Some(match (m.dnd, m.notif_count) {
             (true, _) => "Do not disturb".to_string(),
             (false, 0) => "No notifications".to_string(),
@@ -358,6 +377,41 @@ fn critters(c: &mut Ctx, m: &Model, hover: Option<Hit>, x: f32, hits: &mut Hits)
     }
     hits.items.push((Hit::Cat, x, x + cw));
     cw
+}
+
+/// The roaming cat asleep in the bar, as tall as the bar allows
+fn docked_cat(c: &mut Ctx, m: &Model, hover: Option<Hit>, x: f32, hits: &mut Hits) -> f32 {
+    let Some(frame) = m.cat else { return 0.0 };
+    let h = c.theme.height as f32;
+    let (bx0, by0, bx1, by1) = crate::roamer::SLEEP_BOX;
+    let k = (h - 10.0) / (by1 - by0);
+    let w = (bx1 - bx0) * k + 12.0;
+    hover_pill(c, hover == Some(Hit::Pet), x, w);
+    sleeping_cat(c, frame, k, x + 6.0 - bx0 * k, (h - (by1 - by0) * k) / 2.0 - by0 * k);
+    hits.items.push((Hit::Pet, x, x + w));
+    w
+}
+
+/// The same in a bar at the left or right: as wide as the bar allows
+fn docked_cat_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y: f32) -> f32 {
+    let Some(frame) = m.cat else { return 0.0 };
+    let w = c.theme.width as f32;
+    let (bx0, by0, bx1, by1) = crate::roamer::SLEEP_BOX;
+    let k = (w - 10.0) / (bx1 - bx0);
+    let h = (by1 - by0) * k + 12.0;
+    hover_pill_v(c, hover == Some(Hit::Pet), y, h);
+    sleeping_cat(c, frame, k, 5.0 - bx0 * k, y + 6.0 - by0 * k);
+    h
+}
+
+/// The sleeping cat's frame, its canvas scaled by `k` with its top-left at (x, y), logical
+fn sleeping_cat(c: &mut Ctx, frame: usize, k: f32, x: f32, y: f32) {
+    if c.dry {
+        return;
+    }
+    let s = c.s;
+    let width = (crate::roamer::CANVAS.0 * k * s).round() as u32;
+    c.art.cat(width).draw(c.pm, crate::roamer::Act::Sleep, frame, false, (x * s).round() as i32, (y * s).round() as i32);
 }
 
 /// Low (on battery, at or under the threshold), charging, plugged in and full, or normal
@@ -592,7 +646,7 @@ fn draw_vertical(c: &mut Ctx, h: f32, m: &Model, hover: Option<Hit>) -> Hits {
     let t = c.theme;
     draw::clear(c.pm, t.bg);
     let mut hits = Hits::default();
-    for (mods, side) in [(&t.left, Side::Left), (&t.centre, Side::Centre), (&t.right, Side::Right)] {
+    for (mods, side) in sections(t, m) {
         let mut scratch = Hits::default();
         c.dry = true;
         let heights: Vec<f32> = mods.iter().map(|md| item_v(c, *md, m, hover, 0.0, &mut scratch)).collect();
@@ -619,6 +673,7 @@ fn item_v(c: &mut Ctx, md: Module, m: &Model, hover: Option<Hit>, y: f32, hits: 
     let w = c.theme.width as f32;
     let (hit, h) = match md {
         Module::Workspaces => return workspaces_v(c, m, hover, y, hits),
+        Module::DockedCat => (Hit::Pet, docked_cat_v(c, m, hover, y)),
         Module::Clock => (Hit::Clock, clock_v(c, m, hover, y)),
         Module::Critters => (Hit::Cat, critters_v(c, m, hover, y)),
         Module::Wifi => {
