@@ -1,0 +1,1063 @@
+//! bongobar: a Hyprland bar drawn on the CPU (no GL), so it idles in a few megabytes.
+//! One calloop loop runs everything; each data source marks what changed and the loop redraws.
+
+#![allow(clippy::too_many_arguments)] // drawing calls take a position, a size and a colour
+
+mod art;
+mod bar;
+mod clock;
+mod critters;
+mod draw;
+mod float;
+mod hypr;
+mod ipc;
+mod keys;
+mod notifs;
+mod panel;
+mod popup;
+mod sys;
+mod theme;
+
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState},
+    delegate_registry,
+    output::{OutputHandler, OutputState},
+    reexports::{
+        calloop::{
+            channel::{self, Event as ChanEvent},
+            generic::Generic,
+            timer::{TimeoutAction, Timer},
+            EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken,
+        },
+        calloop_wayland_source::WaylandSource,
+        client::{
+            globals::registry_queue_init,
+            protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
+            Connection, QueueHandle, WEnum,
+        },
+    },
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        Capability, SeatHandler, SeatState,
+    },
+    shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
+    shm::{Shm, ShmHandler},
+};
+
+use panel::{Globals, NoEvents, Panel, Spec};
+
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
+const KEY_ESC: u32 = 1;
+const SYS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub struct App {
+    registry: RegistryState,
+    seat: SeatState,
+    output: OutputState,
+    g: Globals,
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    qh: QueueHandle<App>,
+    handle: LoopHandle<'static, App>,
+
+    text: draw::Text,
+    theme: theme::Theme,
+    art: art::Art,
+    critters: critters::Critters,
+    paw_timer: bool,
+
+    bar: Panel,
+    bar_dirty: bool,
+    bar_hits: bar::Hits,
+    bar_hover: Option<bar::Hit>,
+    model: bar::Model,
+    ws_dirty: bool,
+    hypr_buf: Vec<u8>,
+
+    notifs: notifs::Shared,
+    dbus: Option<zbus::blocking::Connection>,
+    /// The store changed: lay the surfaces out again
+    notif_dirty: bool,
+    expiry: Option<RegistrationToken>,
+    toasts: Option<Popup>,
+    centre: Option<Popup>,
+    centre_scroll: f32,
+
+    floaters: Vec<Floater>,
+    /// The critter list changed (or an output did): match the floating surfaces to it
+    floaters_dirty: bool,
+
+    exit: bool,
+}
+
+/// A notification surface and what is drawn on it
+struct Popup {
+    panel: Panel,
+    cards: Vec<popup::Card>,
+    hits: popup::Hits,
+    hover: Option<popup::PopHit>,
+    dirty: bool,
+}
+
+impl Popup {
+    fn new(panel: Panel) -> Self {
+        Popup { panel, cards: Vec::new(), hits: popup::Hits::default(), hover: None, dirty: true }
+    }
+}
+
+/// A floating critter's surface; x, y and size are logical and mirror its saved Companion
+struct Floater {
+    id: String,
+    kind: String,
+    x: f64,
+    y: f64,
+    size: f64,
+    panel: Panel,
+    hover: Option<float::FHit>,
+    drag: Option<Drag>,
+    dirty: bool,
+}
+
+enum Drag {
+    /// Moving: where in the surface it was grabbed
+    Move { gx: f64, gy: f64 },
+    /// Resizing: size minus the pointer's x when grabbed
+    Resize { off: f64 },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Surf {
+    Bar,
+    Toasts,
+    Centre,
+    Floater(usize),
+}
+
+impl App {
+    fn which(&self, s: &wl_surface::WlSurface) -> Option<Surf> {
+        if self.bar.surface() == s {
+            Some(Surf::Bar)
+        } else if self.toasts.as_ref().is_some_and(|p| p.panel.surface() == s) {
+            Some(Surf::Toasts)
+        } else if self.centre.as_ref().is_some_and(|p| p.panel.surface() == s) {
+            Some(Surf::Centre)
+        } else {
+            self.floaters.iter().position(|f| f.panel.surface() == s).map(Surf::Floater)
+        }
+    }
+
+    fn popup_mut(&mut self, which: Surf) -> Option<&mut Popup> {
+        match which {
+            Surf::Toasts => self.toasts.as_mut(),
+            Surf::Centre => self.centre.as_mut(),
+            Surf::Bar | Surf::Floater(_) => None,
+        }
+    }
+
+    /// Lays out the toasts and the centre from the store, creating or dropping their surfaces,
+    /// and sets the timer for the next toast to expire.
+    fn sync_notifs(&mut self) {
+        let (toasts, history, count, dnd, next) = {
+            let Ok(st) = self.notifs.lock() else { return };
+            (st.toasts(), st.history(), st.count(), st.dnd, st.next_expiry())
+        };
+        if count != self.model.notif_count || dnd != self.model.dnd {
+            self.model.notif_count = count;
+            self.model.dnd = dnd;
+            self.bar_dirty = true;
+        }
+
+        if let Some(t) = self.expiry.take() {
+            self.handle.remove(t);
+        }
+        if let Some(at) = next {
+            self.expiry = self
+                .handle
+                .insert_source(Timer::from_deadline(at), |_, _, app| {
+                    app.expiry = None;
+                    let expired = app.notifs.lock().map(|mut s| s.expire(std::time::Instant::now())).unwrap_or_default();
+                    if let Some(c) = &app.dbus {
+                        for id in expired {
+                            notifs::emit_closed(c, id, notifs::Closed::Expired);
+                        }
+                    }
+                    app.notif_dirty = true;
+                    TimeoutAction::Drop
+                })
+                .ok();
+        }
+
+        let s = self.bar.scale();
+        // Toasts
+        let shown: Vec<_> = toasts.into_iter().take(popup::TOASTS_MAX).collect();
+        if shown.is_empty() {
+            self.toasts = None;
+        } else {
+            let w = popup::TOAST_W - 2.0 * popup::EDGE;
+            let cards: Vec<_> = shown.iter().map(|n| popup::card(&mut self.text, s, n, w, 3)).collect();
+            let h = popup::toasts_height(&cards).ceil() as u32;
+            let p = self.toasts.get_or_insert_with(|| {
+                Popup::new(Panel::new(
+                    &self.g,
+                    &self.qh,
+                    Spec {
+                        namespace: "bongobar-toasts",
+                        layer: Layer::Overlay,
+                        anchor: Anchor::TOP | Anchor::RIGHT,
+                        size: (popup::TOAST_W as u32, h),
+                        exclusive: 0,
+                        margin: (8, 8, 0, 0),
+                        keyboard: KeyboardInteractivity::None,
+                    },
+                ))
+            });
+            if !p.panel.configured && p.cards.is_empty() {
+                p.panel.scale120 = self.bar.scale120;
+            }
+            p.panel.resize(popup::TOAST_W as u32, h);
+            p.cards = cards;
+            p.dirty = true;
+        }
+
+        // Centre
+        if let Some(p) = self.centre.as_mut() {
+            let w = popup::CENTRE_W - 2.0 * 14.0;
+            p.cards = history.iter().map(|n| popup::card(&mut self.text, s, n, w, 6)).collect();
+            p.dirty = true;
+        }
+    }
+
+    fn output_size(&self) -> Option<(f64, f64)> {
+        let o = self.output.outputs().next()?;
+        let (w, h) = self.output.info(&o)?.logical_size?;
+        Some((w as f64, h as f64))
+    }
+
+    /// Creates, moves, resizes and drops floating surfaces to match the critter list. Critters
+    /// never placed go to the bottom-right corner, each left of the one before.
+    fn reconcile_floaters(&mut self) {
+        let wanted: Vec<critters::Companion> = self.critters.floating().cloned().collect();
+        self.floaters.retain(|f| wanted.iter().any(|c| c.id == f.id));
+        let mut placed = false;
+        let mut next_x: Option<f64> = None;
+        for mut c in wanted {
+            let h = (c.size * art::ASPECT as f64).round();
+            if c.x < 0.0 || c.y < 0.0 {
+                let Some((ow, oh)) = self.output_size() else { continue };
+                let right = next_x.unwrap_or(ow - 40.0);
+                c.x = (right - c.size).max(0.0);
+                c.y = (oh - h - 40.0).max(0.0);
+                next_x = Some(c.x - 8.0);
+                if let Some(saved) = self.critters.get_mut(&c.id) {
+                    (saved.x, saved.y) = (c.x, c.y);
+                }
+                placed = true;
+            }
+            if let Some(f) = self.floaters.iter_mut().find(|f| f.id == c.id) {
+                if f.drag.is_some() {
+                    continue;
+                }
+                if (f.x, f.y) != (c.x, c.y) {
+                    (f.x, f.y) = (c.x, c.y);
+                    f.panel.move_to(c.x as i32, c.y as i32);
+                }
+                if f.size != c.size {
+                    f.size = c.size;
+                    f.panel.resize(c.size as u32, h as u32);
+                }
+                if f.kind != c.kind {
+                    f.kind = c.kind.clone();
+                    f.dirty = true;
+                }
+                continue;
+            }
+            let mut panel = Panel::new(
+                &self.g,
+                &self.qh,
+                Spec {
+                    namespace: "bongobar-critter",
+                    layer: Layer::Overlay,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    size: (c.size as u32, h as u32),
+                    // -1: placed from the output's corner, ignoring the bar's reserved strip
+                    exclusive: -1,
+                    margin: (c.y as i32, 0, 0, c.x as i32),
+                    keyboard: KeyboardInteractivity::None,
+                },
+            );
+            panel.scale120 = self.bar.scale120;
+            self.floaters.push(Floater { id: c.id, kind: c.kind, x: c.x, y: c.y, size: c.size, panel, hover: None, drag: None, dirty: true });
+        }
+        if placed {
+            self.critters.save();
+        }
+    }
+
+    fn open_centre(&mut self, open: bool) {
+        if open == self.centre.is_some() {
+            return;
+        }
+        let scale120 = self.bar.scale120;
+        self.centre = open.then(|| {
+            let mut p = Popup::new(Panel::new(
+                &self.g,
+                &self.qh,
+                Spec {
+                    namespace: "bongobar-centre",
+                    layer: Layer::Top,
+                    anchor: Anchor::TOP | Anchor::RIGHT | Anchor::BOTTOM,
+                    size: (popup::CENTRE_W as u32, 0),
+                    exclusive: 0,
+                    margin: (8, 8, 8, 0),
+                    keyboard: KeyboardInteractivity::Exclusive,
+                },
+            ));
+            p.panel.scale120 = scale120;
+            p
+        });
+        self.centre_scroll = 0.0;
+        // the toasts would sit on top of the centre's header; they are all in the list anyway
+        self.notif_dirty = true;
+    }
+
+    /// Removes a notification the user dismissed (running its default action if `act`)
+    fn dismiss(&mut self, id: u32, act: bool) {
+        let n = self.notifs.lock().ok().and_then(|mut s| {
+            let n = s.list.iter().find(|n| n.id == id).cloned();
+            s.remove(id);
+            n
+        });
+        if let (Some(n), Some(c)) = (n, &self.dbus) {
+            if act && n.actions.iter().any(|(k, _)| k == "default") {
+                notifs::emit_action(c, id, "default");
+            }
+            notifs::emit_closed(c, id, notifs::Closed::Dismissed);
+        }
+        self.notif_dirty = true;
+    }
+
+    fn clear_notifs(&mut self) {
+        let ids = self.notifs.lock().map(|mut s| s.clear()).unwrap_or_default();
+        if let Some(c) = &self.dbus {
+            for id in ids {
+                notifs::emit_closed(c, id, notifs::Closed::Dismissed);
+            }
+        }
+        self.notif_dirty = true;
+    }
+
+    fn toggle_dnd(&mut self) {
+        if let Ok(mut s) = self.notifs.lock() {
+            s.dnd = !s.dnd;
+        }
+        self.notif_dirty = true;
+    }
+
+    /// One command from the IPC socket; returns the reply
+    fn command(&mut self, line: &str) -> String {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["panel"] => self.open_centre(self.centre.is_none()),
+            ["panel", "open"] => self.open_centre(true),
+            ["panel", "close"] => self.open_centre(false),
+            ["dnd"] => self.toggle_dnd(),
+            ["clear"] => self.clear_notifs(),
+            ["critters"] | ["critters", "toggle"] => self.critters.toggle_all(),
+            ["critters", "dock"] => self.critters.list.iter_mut().for_each(|c| c.docked = true),
+            ["critters", "float"] => self.critters.list.iter_mut().for_each(|c| c.docked = false),
+            ["critter", "add", kind] => {
+                if !art::KINDS.contains(kind) {
+                    return format!("error: kinds are {}", art::KINDS.join(", "));
+                }
+                self.critters.add(kind, -1.0, -1.0, critters::DEFAULT_SIZE);
+            }
+            _ => return format!("error: {}", ipc::HELP),
+        }
+        if words.first().is_some_and(|w| w.starts_with("critter")) {
+            self.critters.save();
+            self.sync_critters();
+        }
+        "ok".into()
+    }
+
+    /// Battery and network, on the slow timer
+    fn tick_sys(&mut self) {
+        let battery = sys::battery();
+        let net = sys::net();
+        if battery != self.model.battery || net != self.model.net {
+            if !matches!(net, sys::Net::Wifi(_)) {
+                self.model.ssid = None;
+            }
+            self.model.battery = battery;
+            self.model.net = net;
+            self.bar_dirty = true;
+        }
+    }
+
+    /// Copies what the bar shows of the critters into the model
+    fn sync_critters(&mut self) {
+        self.floaters_dirty = true;
+        if self.critters.paw != self.model.paw {
+            self.floaters.iter_mut().for_each(|f| f.dirty = true);
+        }
+        let docked: Vec<String> = self.critters.docked().map(|c| c.kind.clone()).collect();
+        if docked != self.model.docked || self.critters.paw != self.model.paw || self.critters.wpm != self.model.wpm {
+            self.model.docked = docked;
+            self.model.paw = self.critters.paw;
+            self.model.wpm = self.critters.wpm;
+            self.bar_dirty = true;
+        }
+    }
+
+    fn tick_clock(&mut self) {
+        let n = clock::now();
+        let (t, d) = (clock::hhmm(&n), clock::date(&n));
+        if t != self.model.time || d != self.model.date {
+            self.model.time = t;
+            self.model.date = d;
+            self.bar_dirty = true;
+        }
+    }
+
+    pub fn scale_changed(&mut self, surface: &wl_surface::WlSurface, scale120: u32, _qh: &QueueHandle<Self>) {
+        match self.which(surface) {
+            Some(Surf::Bar) if self.bar.scale120 != scale120 => {
+                self.bar.scale120 = scale120;
+                self.bar_dirty = true;
+                // the popups lay text out at the bar's scale
+                self.notif_dirty = true;
+            }
+            Some(w @ (Surf::Toasts | Surf::Centre)) => {
+                if let Some(p) = self.popup_mut(w)
+                    && p.panel.scale120 != scale120 {
+                        p.panel.scale120 = scale120;
+                        p.dirty = true;
+                    }
+            }
+            Some(Surf::Floater(i)) => {
+                let f = &mut self.floaters[i];
+                if f.panel.scale120 != scale120 {
+                    f.panel.scale120 = scale120;
+                    f.dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Redraws whatever changed. Called after every batch of events.
+    fn render(&mut self) {
+        if self.ws_dirty {
+            self.ws_dirty = false;
+            if let Some(ws) = hypr::workspaces()
+                && ws != self.model.ws {
+                    self.model.ws = ws;
+                    self.bar_dirty = true;
+                }
+        }
+        if self.notif_dirty {
+            self.notif_dirty = false;
+            self.sync_notifs();
+        }
+        if self.floaters_dirty {
+            self.floaters_dirty = false;
+            self.reconcile_floaters();
+        }
+        let paw = self.critters.paw;
+        let mut drew = false;
+        for f in self.floaters.iter_mut().filter(|f| f.dirty && f.panel.configured) {
+            drew = true;
+            f.dirty = false;
+            let (s, w, h) = (f.panel.scale(), f.panel.w as f32, f.panel.h as f32);
+            let pm = f.panel.canvas();
+            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art };
+            float::draw(&mut ctx, &f.kind, paw, w, h, f.hover);
+            f.panel.present(&self.g.shm);
+        }
+        if drew {
+            // a resize rasterises every size it passes through; keep only the ones on screen
+            let mut keep: Vec<u32> = self.floaters.iter().map(|f| (f.panel.w as f32 * f.panel.scale()).round() as u32).collect();
+            keep.push((bar::CRITTER_W * self.bar.scale()).round() as u32);
+            self.art.forget_sizes_except(&keep);
+        }
+        if let Some(p) = self.toasts.as_mut().filter(|p| p.dirty && p.panel.configured) {
+            p.dirty = false;
+            let (s, w) = (p.panel.scale(), p.panel.w as f32);
+            let pm = p.panel.canvas();
+            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art };
+            p.hits = popup::draw_toasts(&mut ctx, w, &p.cards, p.hover);
+            p.panel.present(&self.g.shm);
+        }
+        if let Some(p) = self.centre.as_mut().filter(|p| p.dirty && p.panel.configured) {
+            p.dirty = false;
+            let (s, w, h) = (p.panel.scale(), p.panel.w as f32, p.panel.h as f32);
+            self.centre_scroll = self.centre_scroll.clamp(0.0, popup::centre_max_scroll(&p.cards, h));
+            let dnd = self.model.dnd;
+            let pm = p.panel.canvas();
+            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art };
+            p.hits = popup::draw_centre(&mut ctx, w, h, &p.cards, dnd, self.centre_scroll, p.hover);
+            p.panel.present(&self.g.shm);
+        }
+        if self.bar_dirty && self.bar.configured {
+            self.bar_dirty = false;
+            let s = self.bar.scale();
+            let w = self.bar.w as f32;
+            let pm = self.bar.canvas();
+            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art };
+            self.bar_hits = bar::draw(&mut ctx, w, &self.model, self.bar_hover);
+            self.bar.present(&self.g.shm);
+        }
+    }
+}
+
+/// `bongobar --snapshot out.png [hover]`: draws the bar offscreen with live data and writes a PNG,
+/// without connecting to Wayland. For checking the look without touching the desktop.
+fn snapshot(path: &str, hover: Option<&str>) {
+    let font = theme::font_path().expect("font");
+    let mut text = draw::Text::load(&font).expect("font");
+    let theme = theme::Theme::default();
+    let n = clock::now();
+    let net = sys::net();
+    let model = bar::Model {
+        time: clock::hhmm(&n),
+        date: clock::date(&n),
+        ws: hypr::workspaces().unwrap_or_default(),
+        battery: sys::battery(),
+        ssid: if matches!(net, sys::Net::Wifi(_)) { sys::ssid() } else { None },
+        net,
+        notif_count: 2,
+        dnd: false,
+        docked: vec!["bongo".into()],
+        paw: art::Paw::Left,
+        wpm: 64,
+    };
+    let mut art = art::Art::default();
+    let (w, s) = (2048.0_f32, 1.25_f32);
+    let mut pm = tiny_skia::Pixmap::new((w * s) as u32, (bar::HEIGHT as f32 * s).ceil() as u32).expect("pixmap");
+    let hover = match hover {
+        Some("clock") => Some(bar::Hit::Clock),
+        Some("wifi") => Some(bar::Hit::Wifi),
+        Some("battery") => Some(bar::Hit::Battery),
+        Some("notifs") => Some(bar::Hit::Notifs),
+        Some("cat") => Some(bar::Hit::Cat),
+        Some(ws) => ws.parse().ok().map(bar::Hit::Workspace),
+        None => None,
+    };
+    let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art };
+    bar::draw(&mut ctx, w, &model, hover);
+    pm.save_png(path).expect("png");
+
+    // The popups, with made-up notifications, next to it
+    let now = std::time::Instant::now();
+    let mk = |id, app: &str, summary: &str, body: &str, urgency, value| notifs::Notif {
+        id,
+        app: app.into(),
+        summary: summary.into(),
+        body: body.into(),
+        icon: String::new(),
+        urgency,
+        actions: vec![],
+        value,
+        tag: None,
+        transient: false,
+        expires: None,
+        toast: true,
+        at: now,
+    };
+    let list = [
+        mk(3, "osd", "Volume", "", 1, Some(45)),
+        mk(2, "Firefox", "Download finished", "thesis-draft-v7-final-final.pdf has finished downloading to ~/Downloads", 1, None),
+        mk(1, "Battery", "Battery low", "15% left. Plug in soon.", 2, None),
+    ];
+    let tw = popup::TOAST_W - 2.0 * popup::EDGE;
+    let cards: Vec<_> = list.iter().map(|n| popup::card(&mut text, s, n, tw, 3)).collect();
+    let th = popup::toasts_height(&cards);
+    let mut pm = tiny_skia::Pixmap::new((popup::TOAST_W * s) as u32, (th * s).ceil() as u32).expect("pixmap");
+    let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art };
+    popup::draw_toasts(&mut ctx, popup::TOAST_W, &cards, Some(popup::PopHit::Close(2)));
+    pm.save_png(path.replace(".png", "-toasts.png")).expect("png");
+
+    let (cw, ch) = (popup::CENTRE_W, 600.0);
+    let cards: Vec<_> = list.iter().map(|n| popup::card(&mut text, s, n, cw - 28.0, 6)).collect();
+    let mut pm = tiny_skia::Pixmap::new((cw * s) as u32, (ch * s) as u32).expect("pixmap");
+    let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art };
+    popup::draw_centre(&mut ctx, cw, ch, &cards, true, 0.0, Some(popup::PopHit::Clear));
+    pm.save_png(path.replace(".png", "-centre.png")).expect("png");
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("--snapshot") => {
+            snapshot(args.get(2).map_or("bar.png", String::as_str), args.get(3).map(String::as_str));
+            return;
+        }
+        Some("ipc") => std::process::exit(ipc::client(&args[2..])),
+        Some("-h" | "--help") => {
+            println!("bongobar            run the bar\nbongobar ipc <cmd>  {}", ipc::HELP);
+            return;
+        }
+        _ => {}
+    }
+    let Some(listener) = ipc::listen() else {
+        eprintln!("bongobar is already running");
+        std::process::exit(1);
+    };
+    let conn = Connection::connect_to_env().expect("not running under Wayland");
+    let (globals, queue) = registry_queue_init::<App>(&conn).expect("wayland registry");
+    let qh = queue.handle();
+
+    let g = Globals {
+        compositor: CompositorState::bind(&globals, &qh).expect("wl_compositor"),
+        layer_shell: LayerShell::bind(&globals, &qh).expect("wlr-layer-shell"),
+        shm: Shm::bind(&globals, &qh).expect("wl_shm"),
+        viewporter: globals.bind(&qh, 1..=1, NoEvents).expect("wp_viewporter"),
+        fractional: globals.bind(&qh, 1..=1, NoEvents).ok(),
+    };
+
+    let font = theme::font_path().expect("no font found (set BONGOBAR_FONT)");
+    let text = draw::Text::load(&font).expect("font");
+
+    let bar = Panel::new(
+        &g,
+        &qh,
+        Spec {
+            namespace: "bongobar",
+            layer: Layer::Top,
+            anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+            size: (0, bar::HEIGHT),
+            exclusive: bar::HEIGHT as i32,
+            margin: (0, 0, 0, 0),
+            keyboard: KeyboardInteractivity::None,
+        },
+    );
+
+    let mut event_loop: EventLoop<App> = EventLoop::try_new().expect("event loop");
+    let handle = event_loop.handle();
+
+    let mut app = App {
+        registry: RegistryState::new(&globals),
+        seat: SeatState::new(&globals, &qh),
+        output: OutputState::new(&globals, &qh),
+        g,
+        pointer: None,
+        keyboard: None,
+        qh: qh.clone(),
+        handle: handle.clone(),
+        text,
+        theme: theme::Theme::default(),
+        art: art::Art::default(),
+        critters: critters::Critters::load(),
+        paw_timer: false,
+        bar,
+        bar_dirty: true,
+        bar_hits: bar::Hits::default(),
+        bar_hover: None,
+        model: bar::Model::default(),
+        ws_dirty: true,
+        hypr_buf: Vec::new(),
+        notifs: notifs::Shared::default(),
+        dbus: None,
+        notif_dirty: true,
+        expiry: None,
+        toasts: None,
+        centre: None,
+        centre_scroll: 0.0,
+        floaters: Vec::new(),
+        floaters_dirty: true,
+        exit: false,
+    };
+    app.tick_clock();
+    app.tick_sys();
+    app.sync_critters();
+
+    WaylandSource::new(conn, queue).insert(handle.clone()).expect("wayland source");
+
+    handle
+        .insert_source(Timer::from_duration(clock::until_next_minute()), |_, _, app| {
+            app.tick_clock();
+            TimeoutAction::ToDuration(clock::until_next_minute())
+        })
+        .expect("clock timer");
+
+    handle
+        .insert_source(Timer::from_duration(SYS_EVERY), |_, _, app| {
+            app.tick_sys();
+            TimeoutAction::ToDuration(SYS_EVERY)
+        })
+        .expect("sys timer");
+
+    match hypr::events() {
+        Ok(stream) => {
+            handle
+                .insert_source(Generic::new(stream, Interest::READ, Mode::Level), |_, stream, app| {
+                    use std::io::Read;
+                    let mut r: &std::os::unix::net::UnixStream = stream.as_ref();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match r.read(&mut chunk) {
+                            // Hyprland went away: the session is over
+                            Ok(0) => {
+                                app.exit = true;
+                                return Ok(PostAction::Remove);
+                            }
+                            Ok(n) => app.hypr_buf.extend_from_slice(&chunk[..n]),
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    for line in hypr::take_lines(&mut app.hypr_buf) {
+                        if hypr::affects_workspaces(&line) {
+                            app.ws_dirty = true;
+                        }
+                    }
+                    Ok(PostAction::Continue)
+                })
+                .expect("hyprland events");
+        }
+        Err(e) => eprintln!("bongobar: no Hyprland event socket ({e}); workspaces will not update"),
+    }
+
+    let (key_tx, key_rx) = channel::channel::<keys::Msg>();
+    if !keys::start(key_tx) {
+        eprintln!("bongobar: no keyboard readable under /dev/input (is the user in the input group?); the critters will sit still");
+    }
+    let timer_handle = handle.clone();
+    handle
+        .insert_source(key_rx, move |ev, _, app| {
+            match ev {
+                ChanEvent::Msg(keys::Msg::Press) => {
+                    app.critters.press();
+                    if !app.paw_timer {
+                        app.paw_timer = true;
+                        let _ = timer_handle.insert_source(Timer::from_duration(critters::PAW_DOWN), |_, _, app| {
+                            let now = std::time::Instant::now();
+                            if app.critters.settle(now) || app.critters.paw == art::Paw::Rest {
+                                app.paw_timer = false;
+                                app.sync_critters();
+                                TimeoutAction::Drop
+                            } else {
+                                TimeoutAction::ToInstant(app.critters.paw_until)
+                            }
+                        });
+                    }
+                }
+                ChanEvent::Msg(keys::Msg::Wpm(n)) => app.critters.wpm = n,
+                ChanEvent::Closed => {}
+            }
+            app.sync_critters();
+        })
+        .expect("key channel");
+
+    // Notifications: zbus serves them from its own thread and pings this loop on every change
+    let (notif_tx, notif_rx) = channel::channel::<notifs::Msg>();
+    app.dbus = notifs::serve(app.notifs.clone(), notif_tx);
+    handle
+        .insert_source(notif_rx, |ev, _, app| {
+            if let ChanEvent::Msg(notifs::Msg::Changed) = ev {
+                app.notif_dirty = true;
+            }
+        })
+        .expect("notification channel");
+
+    handle
+        .insert_source(Generic::new(listener, Interest::READ, Mode::Level), |_, l, app| {
+            while let Ok((stream, _)) = l.accept() {
+                if let Some(line) = ipc::read_command(&stream) {
+                    let reply = app.command(&line);
+                    ipc::answer(&stream, &reply);
+                }
+            }
+            Ok(PostAction::Continue)
+        })
+        .expect("ipc socket");
+
+    while !app.exit {
+        app.render();
+        event_loop.dispatch(None, &mut app).expect("event loop");
+    }
+    let _ = std::fs::remove_file(ipc::path());
+}
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.floaters_dirty = true;
+    }
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.floaters_dirty = true;
+    }
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl LayerShellHandler for App {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        if &self.bar.layer == layer {
+            self.exit = true;
+        } else if self.centre.as_ref().is_some_and(|p| &p.panel.layer == layer) {
+            self.centre = None;
+        } else if self.toasts.as_ref().is_some_and(|p| &p.panel.layer == layer) {
+            self.toasts = None;
+        } else {
+            self.floaters.retain(|f| &f.panel.layer != layer);
+        }
+    }
+
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, cfg: LayerSurfaceConfigure, _: u32) {
+        if &self.bar.layer == layer {
+            if cfg.new_size.0 > 0 {
+                self.bar.w = cfg.new_size.0;
+            }
+            if cfg.new_size.1 > 0 {
+                self.bar.h = cfg.new_size.1;
+            }
+            self.bar.configured = true;
+            self.bar_dirty = true;
+            return;
+        }
+        for p in [self.toasts.as_mut(), self.centre.as_mut()].into_iter().flatten() {
+            if &p.panel.layer == layer {
+                if cfg.new_size.0 > 0 {
+                    p.panel.w = cfg.new_size.0;
+                }
+                if cfg.new_size.1 > 0 {
+                    p.panel.h = cfg.new_size.1;
+                }
+                p.panel.configured = true;
+                p.dirty = true;
+            }
+        }
+        if let Some(f) = self.floaters.iter_mut().find(|f| &f.panel.layer == layer) {
+            if cfg.new_size.0 > 0 {
+                f.panel.w = cfg.new_size.0;
+            }
+            if cfg.new_size.1 > 0 {
+                f.panel.h = cfg.new_size.1;
+            }
+            f.panel.configured = true;
+            f.dirty = true;
+        }
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = self.seat.get_pointer(qh, &seat).ok();
+        }
+        // Raw keycodes are enough (only Esc matters), so no keymap and no libxkbcommon
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = Some(seat.get_keyboard(qh, Kbd));
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Pointer
+            && let Some(p) = self.pointer.take() {
+                p.release();
+            }
+        if cap == Capability::Keyboard
+            && let Some(k) = self.keyboard.take() {
+                k.release();
+            }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl PointerHandler for App {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        for ev in events {
+            match self.which(&ev.surface) {
+                Some(Surf::Bar) => self.bar_pointer(ev),
+                Some(w @ (Surf::Toasts | Surf::Centre)) => self.popup_pointer(w, ev),
+                Some(Surf::Floater(i)) => self.floater_pointer(i, ev),
+                None => {}
+            }
+        }
+    }
+}
+
+impl App {
+    fn bar_pointer(&mut self, ev: &PointerEvent) {
+        let hover = match ev.kind {
+            PointerEventKind::Leave { .. } => None,
+            _ => self.bar_hits.at(ev.position.0 as f32),
+        };
+        if hover != self.bar_hover {
+            self.bar_hover = hover;
+            self.bar_dirty = true;
+            if hover == Some(bar::Hit::Wifi) && self.model.ssid.is_none() && matches!(self.model.net, sys::Net::Wifi(_)) {
+                self.model.ssid = sys::ssid();
+            }
+        }
+        match ev.kind {
+            PointerEventKind::Press { button: BTN_LEFT, .. } => match hover {
+                Some(bar::Hit::Workspace(id)) => hypr::focus_workspace(&id.to_string()),
+                Some(bar::Hit::Cat) => {
+                    self.critters.toggle_all();
+                    self.critters.save();
+                    self.sync_critters();
+                }
+                Some(bar::Hit::Notifs) => self.open_centre(self.centre.is_none()),
+                _ => {}
+            },
+            PointerEventKind::Press { button: BTN_RIGHT | BTN_MIDDLE, .. } if hover == Some(bar::Hit::Notifs) => self.toggle_dnd(),
+            PointerEventKind::Axis { vertical, .. } => {
+                let on_ws = matches!(hover, Some(bar::Hit::Workspace(_) | bar::Hit::Workspaces));
+                let d = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute };
+                if on_ws && d != 0.0 {
+                    hypr::focus_workspace(if d > 0.0 { "\"e+1\"" } else { "\"e-1\"" });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn popup_pointer(&mut self, which: Surf, ev: &PointerEvent) {
+        let Some(p) = self.popup_mut(which) else { return };
+        let hover = match ev.kind {
+            PointerEventKind::Leave { .. } => None,
+            _ => p.hits.at(ev.position.0 as f32, ev.position.1 as f32),
+        };
+        if hover != p.hover {
+            p.hover = hover;
+            p.dirty = true;
+        }
+        match ev.kind {
+            PointerEventKind::Press { button, .. } => match (hover, button) {
+                (Some(popup::PopHit::Card(id)), BTN_LEFT) => self.dismiss(id, true),
+                (Some(popup::PopHit::Card(id) | popup::PopHit::Close(id)), _) => self.dismiss(id, false),
+                (Some(popup::PopHit::Dnd), _) => self.toggle_dnd(),
+                (Some(popup::PopHit::Clear), _) => self.clear_notifs(),
+                _ => {}
+            },
+            PointerEventKind::Axis { vertical, .. } if which == Surf::Centre => {
+                let d = if vertical.absolute != 0.0 { vertical.absolute } else { vertical.discrete as f64 * 40.0 };
+                self.centre_scroll = (self.centre_scroll + d as f32).max(0.0);
+                if let Some(p) = self.centre.as_mut() {
+                    p.dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl App {
+    fn floater_pointer(&mut self, i: usize, ev: &PointerEvent) {
+        let (px, py) = ev.position;
+        let f = &mut self.floaters[i];
+        match ev.kind {
+            PointerEventKind::Motion { .. } => match f.drag {
+                // The surface follows the pointer, so the grab point stays under it
+                Some(Drag::Move { gx, gy }) => {
+                    let (ox, oy) = (f.x, f.y);
+                    f.x = (f.x + px - gx).max(0.0).round();
+                    f.y = (f.y + py - gy).max(0.0).round();
+                    if (f.x, f.y) != (ox, oy) {
+                        f.panel.move_to(f.x as i32, f.y as i32);
+                    }
+                    return;
+                }
+                Some(Drag::Resize { off }) => {
+                    let size = (px + off).clamp(critters::MIN_SIZE, critters::MAX_SIZE).round();
+                    if (size - f.size).abs() >= 1.0 {
+                        f.size = size;
+                        f.panel.resize(size as u32, (size * art::ASPECT as f64).round() as u32);
+                    }
+                    return;
+                }
+                None => {}
+            },
+            PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                if f.drag.take().is_some() {
+                    let (id, x, y, size) = (f.id.clone(), f.x, f.y, f.size);
+                    if let Some(c) = self.critters.get_mut(&id) {
+                        (c.x, c.y, c.size) = (x, y, size);
+                    }
+                    self.critters.save();
+                }
+                return;
+            }
+            _ => {}
+        }
+        if f.drag.is_some() {
+            return;
+        }
+        let hover = match ev.kind {
+            PointerEventKind::Leave { .. } => None,
+            _ => float::hit(f.panel.w as f32, f.panel.h as f32, px as f32, py as f32, f.hover.is_some()),
+        };
+        if hover != f.hover {
+            f.hover = hover;
+            f.dirty = true;
+        }
+        let PointerEventKind::Press { button: BTN_LEFT, .. } = ev.kind else { return };
+        let (id, x, y, size) = (f.id.clone(), f.x, f.y, f.size);
+        match hover {
+            Some(float::FHit::Body) => f.drag = Some(Drag::Move { gx: px, gy: py }),
+            Some(float::FHit::Resize) => f.drag = Some(Drag::Resize { off: size - px }),
+            Some(float::FHit::Add) => {
+                let kind = self.critters.next_kind();
+                let nx = (x - size * 0.8).max(0.0);
+                self.critters.add(kind, nx, y, size);
+            }
+            Some(float::FHit::Dock) => {
+                if let Some(c) = self.critters.get_mut(&id) {
+                    c.docked = true;
+                }
+            }
+            Some(float::FHit::Remove) => self.critters.remove(&id),
+            None => return,
+        }
+        if !matches!(hover, Some(float::FHit::Body | float::FHit::Resize)) {
+            self.critters.save();
+            self.sync_critters();
+        }
+    }
+}
+
+/// User data for the raw keyboard: Esc closes the notification centre.
+struct Kbd;
+
+impl smithay_client_toolkit::dispatch2::Dispatch2<wl_keyboard::WlKeyboard, App> for Kbd {
+    fn event(&self, app: &mut App, _: &wl_keyboard::WlKeyboard, ev: wl_keyboard::Event, _: &Connection, _: &QueueHandle<App>) {
+        if let wl_keyboard::Event::Key { key: KEY_ESC, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } = ev {
+            app.open_centre(false);
+        }
+    }
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.g.shm
+    }
+}
+
+delegate_registry!(App);
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+smithay_client_toolkit::delegate_dispatch2!(App);

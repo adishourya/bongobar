@@ -1,0 +1,22 @@
+[package]
+name = "bongobar"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+evdev = "0.12"
+fontdue = "0.9.5"
+libc = "0.2.191"
+resvg = { version = "0.51.0", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop"] }
+tiny-skia = "0.12.0"
+zbus = "5"
+
+[profile.release]
+lto = true
+opt-level = "s"
+codegen-units = 1
+panic = "abort"
+strip = true
