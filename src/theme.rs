@@ -54,6 +54,7 @@ struct File {
     /// A font family (looked up with fc-match) or a path to a .ttf/.otf
     font: FontName,
     bar: BarFile,
+    layout: LayoutFile,
     colours: ColoursFile,
     clock: ClockFile,
     workspaces: WsFile,
@@ -77,6 +78,92 @@ struct BarFile {
 impl Default for BarFile {
     fn default() -> Self {
         BarFile { height: 34, position: "top".into(), padding: 8.0, text_size: 13.0 }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LayoutFile {
+    left: Vec<String>,
+    centre: Vec<String>,
+    right: Vec<String>,
+    /// Space between neighbouring items
+    gap: f32,
+}
+
+impl Default for LayoutFile {
+    fn default() -> Self {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect();
+        LayoutFile { left: v(&["workspaces"]), centre: v(&["clock"]), right: v(&["critters", "wifi", "battery", "notifications"]), gap: 0.0 }
+    }
+}
+
+/// An item of the bar, for [layout]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Module {
+    Workspaces,
+    Clock,
+    Critters,
+    Wifi,
+    Battery,
+    Notifications,
+}
+
+impl Module {
+    fn parse(s: &str) -> Result<Self, String> {
+        Ok(match s.to_ascii_lowercase().as_str() {
+            "workspaces" | "workspace" => Module::Workspaces,
+            "clock" | "time" => Module::Clock,
+            "critters" | "cat" | "bongo" => Module::Critters,
+            "wifi" | "network" => Module::Wifi,
+            "battery" => Module::Battery,
+            "notifications" | "bell" => Module::Notifications,
+            _ => return Err(format!("unknown bar item \"{s}\" (workspaces, clock, critters, wifi, battery, notifications)")),
+        })
+    }
+}
+
+/// What one workspace slot shows
+#[derive(Clone, Debug, PartialEq)]
+pub enum Icon {
+    Number,
+    Dot,
+    Ring,
+    Pellet,
+    Pacman,
+    Ghost,
+    /// The NixOS snowflake in its own colours
+    Nixos,
+    /// The snowflake in the slot's colour
+    NixosMono,
+    None,
+    /// Any text: a symbol, an emoji the font has, a Nerd Font glyph (with icon_font)
+    Text(String),
+    /// An .svg or .png
+    Image(String),
+}
+
+impl Icon {
+    fn parse(s: &str) -> Result<Self, String> {
+        Ok(match s {
+            "number" => Icon::Number,
+            "dot" => Icon::Dot,
+            "ring" => Icon::Ring,
+            "pellet" | "snack" => Icon::Pellet,
+            "pacman" => Icon::Pacman,
+            "ghost" | "monster" => Icon::Ghost,
+            "nixos" => Icon::Nixos,
+            "nixos-mono" => Icon::NixosMono,
+            "none" | "" => Icon::None,
+            p if p.contains('/') || p.ends_with(".svg") || p.ends_with(".png") => {
+                let path = shellexpand_home(p);
+                if !std::path::Path::new(&path).is_file() {
+                    return Err(format!("workspace icon file {p} not found"));
+                }
+                Icon::Image(path)
+            }
+            t => Icon::Text(t.to_string()),
+        })
     }
 }
 
@@ -131,6 +218,15 @@ impl Default for ClockFile {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct WsFile {
+    /// A starting point for the icons and their colours: numbers, dots, nixos, pacman
+    style: String,
+    active_icon: Option<String>,
+    occupied_icon: Option<String>,
+    empty_icon: Option<String>,
+    /// The accent pill behind the active workspace
+    pill: Option<bool>,
+    icon_size: f32,
+    icon_font: Option<String>,
     /// Always shown; higher ones appear while in use
     shown: i32,
     slot_width: f32,
@@ -144,7 +240,23 @@ struct WsFile {
 
 impl Default for WsFile {
     fn default() -> Self {
-        WsFile { shown: 10, slot_width: 24.0, active_width: 36.0, size: 13.0, active: None, active_text: None, occupied: None, empty: None }
+        WsFile {
+            style: "numbers".into(),
+            active_icon: None,
+            occupied_icon: None,
+            empty_icon: None,
+            pill: None,
+            icon_size: 16.0,
+            icon_font: None,
+            shown: 10,
+            slot_width: 24.0,
+            active_width: 36.0,
+            size: 13.0,
+            active: None,
+            active_text: None,
+            occupied: None,
+            empty: None,
+        }
     }
 }
 
@@ -183,6 +295,8 @@ impl Default for CrittersFile {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct NotifsFile {
+    /// "right" or "left": where toasts and the panel appear
+    position: String,
     /// Seconds a toast stays when the sender leaves it to us
     timeout: f32,
     max_toasts: usize,
@@ -192,7 +306,7 @@ struct NotifsFile {
 
 impl Default for NotifsFile {
     fn default() -> Self {
-        NotifsFile { timeout: 5.0, max_toasts: 3, toast_width: 360.0, centre_width: 380.0 }
+        NotifsFile { position: "right".into(), timeout: 5.0, max_toasts: 3, toast_width: 360.0, centre_width: 380.0 }
     }
 }
 
@@ -215,6 +329,10 @@ pub struct Theme {
     pub bottom: bool,
     pub padding: f32,
     pub text_size: f32,
+    pub left: Vec<Module>,
+    pub centre: Vec<Module>,
+    pub right: Vec<Module>,
+    pub gap: f32,
 
     pub clock_format: String,
     pub date_format: String,
@@ -222,6 +340,13 @@ pub struct Theme {
     pub date_on_hover: bool,
     pub clock: Rgba,
 
+    /// Active, occupied, empty
+    pub ws_icons: [Icon; 3],
+    pub ws_pill: bool,
+    pub ws_icon_size: f32,
+    pub icon_font: Option<String>,
+    /// Occupied ghosts take the four ghost colours in turn
+    pub ws_occupied_auto: bool,
     pub ws_shown: i32,
     pub ws_slot: f32,
     pub ws_active_w: f32,
@@ -241,6 +366,7 @@ pub struct Theme {
     pub critter_w: f32,
     pub show_wpm: bool,
 
+    pub notifs_left: bool,
     pub toast_timeout: std::time::Duration,
     pub toasts_max: usize,
     pub toast_w: f32,
@@ -249,15 +375,56 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Theme::resolve(File::default())
+        Theme::resolve(File::default()).expect("the defaults are valid")
     }
 }
 
+/// A workspace style: icons for active, occupied and empty, whether the active one sits on a
+/// pill, and colours it brings (None: from [colours])
+struct Style {
+    icons: [&'static str; 3],
+    pill: bool,
+    colours: [Option<Rgba>; 3],
+}
+
+fn style(name: &str) -> Result<Style, String> {
+    Ok(match name {
+        "numbers" => Style { icons: ["number"; 3], pill: true, colours: [None; 3] },
+        "dots" => Style { icons: ["dot", "dot", "ring"], pill: false, colours: [None; 3] },
+        "nixos" => Style { icons: ["nixos", "number", "dot"], pill: false, colours: [None; 3] },
+        "pacman" => Style {
+            icons: ["pacman", "ghost", "pellet"],
+            pill: false,
+            colours: [Some(Rgba::hex(0xffd84d)), None, Some(Rgba::hex(0xffb8ae))],
+        },
+        _ => return Err(format!("unknown workspace style \"{name}\" (numbers, dots, nixos, pacman)")),
+    })
+}
+
 impl Theme {
-    fn resolve(f: File) -> Self {
+    fn resolve(f: File) -> Result<Self, String> {
         let k = &f.colours;
         let or = |o: Option<Colour>, d: Colour| o.unwrap_or(d).0;
-        Theme {
+        let modules = |v: &[String]| v.iter().map(|s| Module::parse(s)).collect::<Result<Vec<_>, _>>();
+        let ws = &f.workspaces;
+        let st = style(&ws.style)?;
+        let icon = |o: &Option<String>, d: &str| Icon::parse(o.as_deref().unwrap_or(d));
+        let ws_icons = [icon(&ws.active_icon, st.icons[0])?, icon(&ws.occupied_icon, st.icons[1])?, icon(&ws.empty_icon, st.icons[2])?];
+        let ws_pill = ws.pill.unwrap_or(st.pill);
+        // a colour set in the file wins, then the style's, then [colours]
+        let pick = |o: Option<Colour>, st: Option<Rgba>, d: Colour| o.map(|c| c.0).or(st).unwrap_or(d.0);
+        let ws_active_text = pick(ws.active_text, st.colours[0], if ws_pill { k.on_accent } else { k.accent });
+        let ws_occupied_auto = ws.occupied.is_none() && st.colours[1].is_none() && ws_icons[1] == Icon::Ghost;
+        let ws_occupied = pick(ws.occupied, st.colours[1], k.text);
+        let ws_empty = pick(ws.empty, st.colours[2], k.text_faint);
+        let position = |s: &str, a: &str, b: &str, what: &str| -> Result<bool, String> {
+            match s.to_ascii_lowercase() {
+                x if x == a => Ok(false),
+                x if x == b => Ok(true),
+                _ => Err(format!("{what} must be \"{a}\" or \"{b}\", not \"{s}\"")),
+            }
+        };
+        Ok(Theme {
             bg: k.background.0,
             pill: k.pill.0,
             pill_hi: k.pill_hover.0,
@@ -270,9 +437,13 @@ impl Theme {
 
             font: f.font.0.clone(),
             height: f.bar.height.clamp(16, 200),
-            bottom: f.bar.position.eq_ignore_ascii_case("bottom"),
+            bottom: position(&f.bar.position, "top", "bottom", "bar.position")?,
             padding: f.bar.padding.max(0.0),
             text_size: f.bar.text_size.clamp(6.0, 64.0),
+            left: modules(&f.layout.left)?,
+            centre: modules(&f.layout.centre)?,
+            right: modules(&f.layout.right)?,
+            gap: f.layout.gap.max(0.0),
 
             clock_format: f.clock.format.clone(),
             date_format: f.clock.date_format.clone(),
@@ -280,14 +451,19 @@ impl Theme {
             date_on_hover: f.clock.date_on_hover,
             clock: or(f.clock.colour, k.text),
 
+            ws_icons,
+            ws_pill,
+            ws_icon_size: ws.icon_size.clamp(4.0, 128.0),
+            icon_font: ws.icon_font.clone(),
+            ws_occupied_auto,
             ws_shown: f.workspaces.shown.clamp(0, 50),
             ws_slot: f.workspaces.slot_width.max(8.0),
             ws_active_w: f.workspaces.active_width.max(8.0),
             ws_size: f.workspaces.size.clamp(6.0, 64.0),
             ws_active: or(f.workspaces.active, k.accent),
-            ws_active_text: or(f.workspaces.active_text, k.on_accent),
-            ws_occupied: or(f.workspaces.occupied, k.text),
-            ws_empty: or(f.workspaces.empty, k.text_faint),
+            ws_active_text,
+            ws_occupied,
+            ws_empty,
 
             bat_normal: or(f.battery.normal, k.text),
             bat_charging: or(f.battery.charging, k.text),
@@ -299,16 +475,17 @@ impl Theme {
             critter_w: f.critters.bar_size.clamp(16.0, 200.0),
             show_wpm: f.critters.show_wpm,
 
+            notifs_left: position(&f.notifications.position, "right", "left", "notifications.position")?,
             toast_timeout: std::time::Duration::from_secs_f32(f.notifications.timeout.clamp(0.5, 3600.0)),
             toasts_max: f.notifications.max_toasts.clamp(1, 10),
             toast_w: f.notifications.toast_width.clamp(200.0, 1200.0),
             centre_w: f.notifications.centre_width.clamp(200.0, 1200.0),
-        }
+        })
     }
 
     /// Parses a config file's text
     pub fn parse(text: &str) -> Result<Self, String> {
-        toml::from_str::<File>(text).map(Theme::resolve).map_err(|e| e.to_string())
+        toml::from_str::<File>(text).map_err(|e| e.to_string()).and_then(Theme::resolve)
     }
 
     /// Reads the config file. A missing file is the defaults; a broken one is an error, and the
@@ -389,7 +566,25 @@ mod tests {
     }
 
     #[test]
+    fn styles_and_layout() {
+        let t = Theme::parse("[workspaces]\nstyle = \"pacman\"\nempty_icon = \"·\"\n[layout]\nleft = [\"clock\"]\nright = [\"workspaces\", \"bell\"]").unwrap();
+        assert_eq!(t.ws_icons, [Icon::Pacman, Icon::Ghost, Icon::Text("·".into())]);
+        assert!(t.ws_occupied_auto && !t.ws_pill);
+        assert_eq!(t.ws_active_text, Rgba::hex(0xffd84d));
+        assert_eq!(t.left, vec![Module::Clock]);
+        assert_eq!(t.right, vec![Module::Workspaces, Module::Notifications]);
+        let n = Theme::parse("[workspaces]\nstyle = \"nixos\"\noccupied = \"#ff0000\"").unwrap();
+        assert_eq!(n.ws_icons[0], Icon::Nixos);
+        assert_eq!(n.ws_occupied, Rgba(255, 0, 0, 255));
+        assert_eq!(n.ws_active_text, n.accent); // no pill: the icon takes the accent
+    }
+
+    #[test]
     fn mistakes_are_reported() {
+        assert!(Theme::parse("[layout]\nleft = [\"clok\"]").unwrap_err().contains("clok"));
+        assert!(Theme::parse("[workspaces]\nstyle = \"pacmn\"").unwrap_err().contains("pacmn"));
+        assert!(Theme::parse("[workspaces]\nactive_icon = \"~/nope.svg\"").unwrap_err().contains("not found"));
+        assert!(Theme::parse("[bar]\nposition = \"side\"").unwrap_err().contains("bar.position"));
         assert!(Theme::parse("[bar]\nheigth = 30").unwrap_err().contains("heigth"));
         assert!(Theme::parse("[colours]\ntext = \"red\"").unwrap_err().contains("not a colour"));
     }

@@ -3,9 +3,12 @@
 A bar for Hyprland, drawn on the CPU into shared-memory buffers: no GL, so it never loads the
 GPU driver. Rust, one event loop, pure-Rust dependencies.
 
-- **Left:** workspaces 1–10 (occupied, active). Click one to go there; scroll to step.
-- **Centre:** the time (hover for the date).
-- **Right:** the docked bongo cat with words per minute, Wi-Fi, battery and the bell.
+- **Workspaces** (left by default). Click one to go there; scroll to step. The active, busy and
+  empty ones can each show a number, a dot, the NixOS logo, Pac-Man, a ghost, any text, or your
+  own .svg/.png. The styles `numbers`, `dots`, `nixos` and `pacman` are ready-made.
+- **Clock** (centre by default): any `date` format; hover for the date.
+- **Right by default:** the docked bongo cat with words per minute, Wi-Fi, battery and the bell.
+- **Layout:** any item can go left, centre or right, in any order, or be left out.
 - **Notifications:** an `org.freedesktop.Notifications` server.
   - Toasts appear top-right.
   - `x-dunst-stack-tag`/`synchronous` notifications replace in place, and `int:value` draws a meter.
@@ -30,3 +33,6 @@ Settings live in `~/.config/bongobar/config.toml` and apply the moment you save 
 `bongobar --default-config` prints every key with its default (also `config.example.toml`).
 Build with
 `nix-shell --run 'cargo build --release'`. Nix: `package.nix`.
+
+The NixOS snowflake (`assets/icons/`) is from [nixos-artwork](https://github.com/NixOS/nixos-artwork),
+CC-BY 4.0.

@@ -13,6 +13,14 @@ position = "top"        # or "bottom"
 padding = 8             # from the screen edges to the first and last item
 text_size = 13          # battery %, hover details
 
+[layout]
+# What sits where, in order, from: workspaces, clock, critters, wifi, battery, notifications.
+# Leave an item out to hide it.
+left   = ["workspaces"]
+centre = ["clock"]
+right  = ["critters", "wifi", "battery", "notifications"]
+gap = 0                 # extra space between neighbouring items
+
 [colours]
 background = "#0e0e0e"
 pill       = "#202020"  # behind hovered items and notification cards
@@ -32,14 +40,33 @@ date_on_hover = true
 # colour = "#e5e5e5"        # default: colours.text
 
 [workspaces]
+# A starting point for what the slots show; the keys below change any part of it:
+#   "numbers"  numbers, the active one on an accent pill
+#   "dots"     a dot for the active and busy ones, a ring for empty ones
+#   "nixos"    the NixOS logo for the active one, numbers for busy ones, dots for empty ones
+#   "pacman"   Pac-Man for the active one (he chomps as you type), ghosts for busy ones, pellets
+#              for empty ones
+style = "numbers"
 shown = 10              # always shown; higher ones appear while in use
 slot_width = 24
 active_width = 36
-size = 13
-# active      = "#c7c7c7"   # the active pill; default: colours.accent
-# active_text = "#404040"   # default: colours.on_accent
-# occupied    = "#e5e5e5"   # has windows; default: colours.text
-# empty       = "#767676"   # default: colours.text_faint
+size = 13               # numbers and text icons
+icon_size = 16          # shapes and pictures
+
+# What each slot shows: "number", "dot", "ring", "pellet", "pacman", "ghost", "nixos",
+# "nixos-mono" (the logo in the slot's colour), "none", any text ("●", "★", a Nerd Font glyph),
+# or the path of an .svg or .png
+# active_icon   = "number"
+# occupied_icon = "number"  # has windows
+# empty_icon    = "number"
+# pill = true               # the pill behind the active one
+# icon_font = "Symbols Nerd Font"   # for text icons the main font doesn't have
+
+# active      = "#c7c7c7"   # the pill; default: colours.accent
+# active_text = "#404040"   # the active one's icon; default: colours.on_accent on a pill,
+#                           #   colours.accent without (pacman: yellow)
+# occupied    = "#e5e5e5"   # default: colours.text (ghosts: their four colours)
+# empty       = "#767676"   # default: colours.text_faint (pacman: pellet pink)
 
 [battery]
 low_at = 15             # percent, on battery, at or below which it turns `low`
@@ -54,6 +81,7 @@ bar_size = 38           # width of a critter docked in the bar
 show_wpm = true
 
 [notifications]
+position = "right"      # or "left": where toasts and the panel appear
 timeout = 5             # seconds, when the sender doesn't say
 max_toasts = 3
 toast_width = 360

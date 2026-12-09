@@ -211,10 +211,10 @@ impl App {
                     Spec {
                         namespace: "bongobar-toasts",
                         layer: Layer::Overlay,
-                        anchor: Anchor::TOP | Anchor::RIGHT,
+                        anchor: toast_anchor(&self.theme),
                         size: (toast_w as u32, h),
                         exclusive: 0,
-                        margin: (8, 8, 0, 0),
+                        margin: (8, 8, 8, 8),
                         keyboard: KeyboardInteractivity::None,
                     },
                 ))
@@ -315,10 +315,10 @@ impl App {
                 Spec {
                     namespace: "bongobar-centre",
                     layer: Layer::Top,
-                    anchor: Anchor::TOP | Anchor::RIGHT | Anchor::BOTTOM,
+                    anchor: centre_anchor(&self.theme),
                     size: (centre_w, 0),
                     exclusive: 0,
-                    margin: (8, 8, 8, 0),
+                    margin: (8, 8, 8, 8),
                     keyboard: KeyboardInteractivity::Exclusive,
                 },
             ));
@@ -486,11 +486,23 @@ impl App {
         if (t.height, t.bottom) != (old.height, old.bottom) {
             self.bar.reshape(bar_anchor(t), (0, t.height), t.height as i32);
         }
+        if t.icon_font != old.icon_font {
+            self.art.icon_font = icon_font(t);
+        }
+        self.art.forget_icons();
+        let moved = (t.notifs_left, t.bottom) != (old.notifs_left, old.bottom);
         if let Ok(mut st) = self.notifs.lock() {
             st.default_timeout = Some(t.toast_timeout);
         }
         if t.clock_has_seconds() != old.clock_has_seconds() {
             self.start_clock();
+        }
+        if moved {
+            // made again on the new side
+            self.toasts = None;
+            if self.centre.take().is_some() {
+                self.open_centre(true);
+            }
         }
         self.tick_clock();
         self.bar_dirty = true;
@@ -564,7 +576,7 @@ impl App {
             f.dirty = false;
             let (s, w, h) = (f.panel.scale(), f.panel.w as f32, f.panel.h as f32);
             let pm = f.panel.canvas();
-            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art };
+            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
             float::draw(&mut ctx, &f.kind, paw, w, h, f.hover);
             f.panel.present(&self.g.shm);
         }
@@ -578,7 +590,7 @@ impl App {
             p.dirty = false;
             let (s, w) = (p.panel.scale(), p.panel.w as f32);
             let pm = p.panel.canvas();
-            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art };
+            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
             p.hits = popup::draw_toasts(&mut ctx, w, &p.cards, p.hover);
             p.panel.present(&self.g.shm);
         }
@@ -588,7 +600,7 @@ impl App {
             self.centre_scroll = self.centre_scroll.clamp(0.0, popup::centre_max_scroll(&p.cards, h));
             let dnd = self.model.dnd;
             let pm = p.panel.canvas();
-            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art };
+            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
             p.hits = popup::draw_centre(&mut ctx, w, h, &p.cards, dnd, self.centre_scroll, p.hover);
             p.panel.present(&self.g.shm);
         }
@@ -597,7 +609,7 @@ impl App {
             let s = self.bar.scale();
             let w = self.bar.w as f32;
             let pm = self.bar.canvas();
-            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art };
+            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
             self.bar_hits = bar::draw(&mut ctx, w, &self.model, self.bar_hover);
             self.bar.present(&self.g.shm);
         }
@@ -606,6 +618,22 @@ impl App {
 
 fn bar_anchor(t: &theme::Theme) -> Anchor {
     Anchor::LEFT | Anchor::RIGHT | if t.bottom { Anchor::BOTTOM } else { Anchor::TOP }
+}
+
+/// Toasts: in the corner on the notifications' side, at the bar's edge of the screen
+fn toast_anchor(t: &theme::Theme) -> Anchor {
+    (if t.notifs_left { Anchor::LEFT } else { Anchor::RIGHT }) | if t.bottom { Anchor::BOTTOM } else { Anchor::TOP }
+}
+
+/// The notification panel: full height on the notifications' side
+fn centre_anchor(t: &theme::Theme) -> Anchor {
+    Anchor::TOP | Anchor::BOTTOM | if t.notifs_left { Anchor::LEFT } else { Anchor::RIGHT }
+}
+
+/// The font for text workspace icons, when the config names one
+fn icon_font(t: &theme::Theme) -> Option<draw::Text> {
+    let name = t.icon_font.as_deref()?;
+    theme::font_path(name).and_then(|p| draw::Text::load(&p).ok())
 }
 
 /// `bongobar --snapshot out.png [hover]`: draws the bar offscreen with live data and writes a PNG,
@@ -631,7 +659,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
         paw: art::Paw::Left,
         wpm: 64,
     };
-    let mut art = art::Art::default();
+    let mut art = art::Art::new(icon_font(&theme));
     let (w, s) = (2048.0_f32, 1.25_f32);
     let mut pm = tiny_skia::Pixmap::new((w * s) as u32, (theme.height as f32 * s).ceil() as u32).expect("pixmap");
     let hover = match hover {
@@ -643,7 +671,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
         Some(ws) => ws.parse().ok().map(bar::Hit::Workspace),
         None => None,
     };
-    let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art };
+    let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
     bar::draw(&mut ctx, w, &model, hover);
     pm.save_png(path).expect("png");
 
@@ -673,14 +701,14 @@ fn snapshot(path: &str, hover: Option<&str>) {
     let cards: Vec<_> = list.iter().map(|n| popup::card(&mut text, s, n, tw, 3)).collect();
     let th = popup::toasts_height(&cards);
     let mut pm = tiny_skia::Pixmap::new((theme.toast_w * s) as u32, (th * s).ceil() as u32).expect("pixmap");
-    let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art };
+    let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
     popup::draw_toasts(&mut ctx, theme.toast_w, &cards, Some(popup::PopHit::Close(2)));
     pm.save_png(path.replace(".png", "-toasts.png")).expect("png");
 
     let (cw, ch) = (theme.centre_w, 600.0);
     let cards: Vec<_> = list.iter().map(|n| popup::card(&mut text, s, n, cw - 28.0, 6)).collect();
     let mut pm = tiny_skia::Pixmap::new((cw * s) as u32, (ch * s) as u32).expect("pixmap");
-    let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art };
+    let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
     popup::draw_centre(&mut ctx, cw, ch, &cards, true, 0.0, Some(popup::PopHit::Clear));
     pm.save_png(path.replace(".png", "-centre.png")).expect("png");
 }
@@ -755,8 +783,8 @@ fn main() {
         text,
         config_text: std::fs::read_to_string(theme::config_path()).ok(),
         clock_timer: None,
+        art: art::Art::new(icon_font(&theme)),
         theme,
-        art: art::Art::default(),
         critters: critters::Critters::load(),
         paw_timer: false,
         bar,
