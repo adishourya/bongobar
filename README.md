@@ -3,6 +3,16 @@
 A bar for Hyprland, drawn on the CPU into shared-memory buffers: no GL, so it never loads the
 GPU driver. Rust, one event loop, pure-Rust dependencies.
 
+![The bar along the bottom of the screen: notifications and workspaces on the left, the clock in the middle, and on the right the bongo cat at its keyboard, the orange cat asleep, Wi-Fi and battery](assets/screenshots/bar.png)
+
+![The right end of the bar, close up: the bongo cat at its keyboard with the typing speed, the orange cat curled up asleep, Wi-Fi and battery](assets/screenshots/bar-cats.png)
+
+The orange cat roams the desktop over your windows: it sleeps, runs after the pointer, is petted
+when you rub the pointer over it, and bats at the pointer once it catches up. Right-click it and
+it goes to sleep in the bar, as above.
+
+![The orange cat's four activities: asleep, running, being petted, and batting at the pointer](assets/screenshots/cat.png)
+
 - **Workspaces** (left by default). Click one to go there; scroll to step. The active, busy and
   empty ones can each show a number, a dot, the NixOS logo, Pac-Man, a ghost, any text, or your
   own .svg/.png. The styles `numbers`, `dots`, `nixos` and `pacman` are ready-made.
