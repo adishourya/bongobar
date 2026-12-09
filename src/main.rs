@@ -16,6 +16,7 @@ mod keys;
 mod notifs;
 mod panel;
 mod popup;
+mod roamer;
 mod sys;
 mod theme;
 
@@ -96,6 +97,14 @@ pub struct App {
     floaters: Vec<Floater>,
     /// The critter list changed (or an output did): match the floating surfaces to it
     floaters_dirty: bool,
+    /// The roaming cat, while it's out
+    cat: Option<CatSurf>,
+    /// Hidden with `bongobar ipc cat hide`, until shown again
+    cat_hidden: bool,
+    /// The cat's surface may need making, dropping or changing
+    cat_check: bool,
+    /// Time zero for the cat's clock
+    epoch: std::time::Instant,
 
     exit: bool,
 }
@@ -122,6 +131,27 @@ struct Tooltip {
     dirty: bool,
 }
 
+struct CatSurf {
+    roamer: roamer::Roamer,
+    panel: Panel,
+    /// Its frames at the surface's size, made on first draw
+    sprites: Option<roamer::Sprites>,
+    timer: Option<RegistrationToken>,
+    /// Its clock at the last tick
+    last: f64,
+    /// Where its surface is, logical
+    at: (i32, i32),
+    /// The frame on screen: act, frame, facing left
+    shown: Option<(roamer::Act, usize, bool)>,
+    /// What the input region was set for
+    region: Option<(roamer::Act, bool, u32)>,
+    dirty: bool,
+    /// Its output's top-left, in the compositor's global logical space
+    origin: (f64, f64),
+    /// Rubbing: last motion time, distance rubbed since, last pointer position
+    rub: (f64, f64, Option<(f64, f64)>),
+}
+
 struct Floater {
     id: String,
     kind: String,
@@ -145,6 +175,7 @@ enum Drag {
 enum Surf {
     Bar,
     Tooltip,
+    Cat,
     Toasts,
     Centre,
     Floater(usize),
@@ -156,6 +187,8 @@ impl App {
             Some(Surf::Bar)
         } else if self.tooltip.as_ref().is_some_and(|p| p.panel.surface() == s) {
             Some(Surf::Tooltip)
+        } else if self.cat.as_ref().is_some_and(|c| c.panel.surface() == s) {
+            Some(Surf::Cat)
         } else if self.toasts.as_ref().is_some_and(|p| p.panel.surface() == s) {
             Some(Surf::Toasts)
         } else if self.centre.as_ref().is_some_and(|p| p.panel.surface() == s) {
@@ -169,7 +202,7 @@ impl App {
         match which {
             Surf::Toasts => self.toasts.as_mut(),
             Surf::Centre => self.centre.as_mut(),
-            Surf::Bar | Surf::Tooltip | Surf::Floater(_) => None,
+            Surf::Bar | Surf::Tooltip | Surf::Cat | Surf::Floater(_) => None,
         }
     }
 
@@ -387,6 +420,18 @@ impl App {
             ["critters"] | ["critters", "toggle"] => self.critters.toggle_all(),
             ["critters", "dock"] => self.critters.list.iter_mut().for_each(|c| c.docked = true),
             ["critters", "float"] => self.critters.list.iter_mut().for_each(|c| c.docked = false),
+            ["cat"] | ["cat", "toggle"] => self.cat_hidden = !self.cat_hidden,
+            ["cat", "show"] => self.cat_hidden = false,
+            ["cat", "hide"] => self.cat_hidden = true,
+            ["cat", "wake"] => {
+                let now = self.secs();
+                match self.cat.as_mut() {
+                    Some(c) => c.roamer.wake(now),
+                    None => return "error: the cat isn't out (cat show, or [cat] enabled)".into(),
+                }
+                self.cat_update(now);
+                self.cat_schedule(0.0);
+            }
             ["critter", "add", kind] => {
                 if !art::KINDS.contains(kind) {
                     return format!("error: kinds are {}", art::KINDS.join(", "));
@@ -394,6 +439,12 @@ impl App {
                 self.critters.add(kind, -1.0, -1.0, critters::DEFAULT_SIZE);
             }
             _ => return format!("error: {}", ipc::HELP),
+        }
+        if words.first() == Some(&"cat") {
+            self.cat_check = true;
+            if self.cat_hidden && !self.theme.cat_enabled {
+                return "ok (the cat is off in the config: [cat] enabled = false)".into();
+            }
         }
         if words.first().is_some_and(|w| w.starts_with("critter")) {
             self.critters.save();
@@ -524,6 +575,7 @@ impl App {
         self.bar_dirty = true;
         self.notif_dirty = true;
         self.floaters.iter_mut().for_each(|f| f.dirty = true);
+        self.cat_check = true;
     }
 
     /// (Re)starts the clock timer: every minute, or every second when the format shows seconds.
@@ -554,6 +606,13 @@ impl App {
                     && p.panel.scale120 != scale120 {
                         p.panel.scale120 = scale120;
                         p.dirty = true;
+                    }
+            }
+            Some(Surf::Cat) => {
+                if let Some(c) = self.cat.as_mut()
+                    && c.panel.scale120 != scale120 {
+                        c.panel.scale120 = scale120;
+                        c.dirty = true;
                     }
             }
             Some(Surf::Tooltip) => {
@@ -592,6 +651,11 @@ impl App {
             self.floaters_dirty = false;
             self.reconcile_floaters();
         }
+        if self.cat_check {
+            self.cat_check = false;
+            self.reconcile_cat();
+        }
+        self.draw_cat();
         let pose = art::Pose { paw: self.critters.paw, stroke: self.critters.stroke };
         let mut drew = false;
         for f in self.floaters.iter_mut().filter(|f| f.dirty && f.panel.configured) {
@@ -830,6 +894,21 @@ fn snapshot(path: &str, hover: Option<&str>) {
         }
     }
     pm.save_png(path.replace(".png", "-critters.png")).expect("png");
+
+    // The roaming cat: its four acts, frame by frame, each also facing left
+    let sprites = roamer::Sprites::new((130.0 * s).round() as u32);
+    let (cw, ch) = (sprites.width(), (sprites.width() as f32 * roamer::CANVAS.1 / roamer::CANVAS.0).round() as u32);
+    let acts = [roamer::Act::Sleep, roamer::Act::Run, roamer::Act::Pet, roamer::Act::Play];
+    let mut pm = tiny_skia::Pixmap::new(6 * cw, 4 * ch).expect("pixmap");
+    draw::clear(&mut pm, draw::Rgba::hex(0x3b4252));
+    for (r, act) in acts.into_iter().enumerate() {
+        for i in 0..6 {
+            let mut cell = tiny_skia::Pixmap::new(cw, ch).expect("pixmap");
+            sprites.draw(&mut cell, act, i.min(4), i == 5);
+            pm.draw_pixmap((i as u32 * cw) as i32, (r as u32 * ch) as i32, cell.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+        }
+    }
+    pm.save_png(path.replace(".png", "-cat.png")).expect("png");
 }
 
 fn main() {
@@ -923,6 +1002,10 @@ fn main() {
         centre_scroll: 0.0,
         floaters: Vec::new(),
         floaters_dirty: true,
+        cat: None,
+        cat_hidden: false,
+        cat_check: true,
+        epoch: std::time::Instant::now(),
         exit: false,
     };
     if let Ok(mut st) = app.notifs.lock() {
@@ -1064,9 +1147,12 @@ impl OutputHandler for App {
     }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
         self.floaters_dirty = true;
+        self.cat_check = true;
     }
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
         self.floaters_dirty = true;
+        // the cat waits for its output's size, and keeps to it when it changes
+        self.cat_check = true;
     }
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
@@ -1077,6 +1163,10 @@ impl LayerShellHandler for App {
             self.exit = true;
         } else if self.tooltip.as_ref().is_some_and(|p| &p.panel.layer == layer) {
             self.tooltip = None;
+        } else if self.cat.as_ref().is_some_and(|c| &c.panel.layer == layer) {
+            if let Some(t) = self.cat.take().and_then(|c| c.timer) {
+                self.handle.remove(t);
+            }
         } else if self.centre.as_ref().is_some_and(|p| &p.panel.layer == layer) {
             self.centre = None;
         } else if self.toasts.as_ref().is_some_and(|p| &p.panel.layer == layer) {
@@ -1096,6 +1186,17 @@ impl LayerShellHandler for App {
             }
             self.bar.configured = true;
             self.bar_dirty = true;
+            return;
+        }
+        if let Some(c) = self.cat.as_mut().filter(|c| &c.panel.layer == layer) {
+            if cfg.new_size.0 > 0 {
+                c.panel.w = cfg.new_size.0;
+            }
+            if cfg.new_size.1 > 0 {
+                c.panel.h = cfg.new_size.1;
+            }
+            c.panel.configured = true;
+            c.dirty = true;
             return;
         }
         if let Some(p) = self.tooltip.as_mut().filter(|p| &p.panel.layer == layer) {
@@ -1163,6 +1264,7 @@ impl PointerHandler for App {
                 Some(Surf::Bar) => self.bar_pointer(ev),
                 Some(w @ (Surf::Toasts | Surf::Centre)) => self.popup_pointer(w, ev),
                 Some(Surf::Floater(i)) => self.floater_pointer(i, ev),
+                Some(Surf::Cat) => self.cat_pointer_event(ev),
                 Some(Surf::Tooltip) | None => {}
             }
         }
@@ -1336,3 +1438,193 @@ impl ProvidesRegistryState for App {
 }
 
 smithay_client_toolkit::delegate_dispatch2!(App);
+
+// ---- the roaming cat --------------------------------------------------------------------------
+
+/// An output, its global logical top-left, and its logical size
+type CatOutput = (wl_output::WlOutput, (f64, f64), (f64, f64));
+
+impl App {
+    /// The cat's clock: seconds since start
+    fn secs(&self) -> f64 {
+        self.epoch.elapsed().as_secs_f64()
+    }
+
+    /// The output the cat lives on (the first): its global logical top-left and its size
+    fn cat_output(&self) -> Option<CatOutput> {
+        let o = self.output.outputs().next()?;
+        let info = self.output.info(&o)?;
+        let (x, y) = info.logical_position?;
+        let (w, h) = info.logical_size?;
+        Some((o, (x as f64, y as f64), (w as f64, h as f64)))
+    }
+
+    /// The part of the output the cat keeps to: all of it but the bar's strip
+    fn cat_area(&self, (w, h): (f64, f64)) -> (f32, f32, f32, f32) {
+        let (w, h, b) = (w as f32, h as f32, self.theme.thickness() as f32);
+        match self.theme.edge {
+            theme::Edge::Top => (0.0, b, w, h),
+            theme::Edge::Bottom => (0.0, 0.0, w, h - b),
+            theme::Edge::Left => (b, 0.0, w, h),
+            theme::Edge::Right => (0.0, 0.0, w - b, h),
+        }
+    }
+
+    /// Lets the cat out, takes it away, or brings it in line with the settings
+    fn reconcile_cat(&mut self) {
+        if !self.theme.cat_enabled || self.cat_hidden {
+            if let Some(t) = self.cat.take().and_then(|c| c.timer) {
+                self.handle.remove(t);
+            }
+            return;
+        }
+        let Some((out, origin, size)) = self.cat_output() else { return };
+        let area = self.cat_area(size);
+        let cfg = self.theme.cat;
+        if let Some(c) = self.cat.as_mut() {
+            c.roamer.area = area;
+            c.origin = origin;
+            if c.roamer.cfg != cfg {
+                if c.roamer.cfg.size != cfg.size {
+                    c.panel.resize(cfg.size.round() as u32, cfg.height().round() as u32);
+                    (c.sprites, c.shown, c.region) = (None, None, None);
+                }
+                c.roamer.cfg = cfg;
+            }
+            return;
+        }
+        let now = self.secs();
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7);
+        let roamer = roamer::Roamer::new(cfg, area, now, seed);
+        let at = (roamer.pos.0.round() as i32, roamer.pos.1.round() as i32);
+        let mut panel = Panel::new_on(
+            &self.g,
+            &self.qh,
+            Spec {
+                namespace: "bongobar-cat",
+                // over windows, under fullscreen ones
+                layer: Layer::Top,
+                anchor: Anchor::TOP | Anchor::LEFT,
+                size: (cfg.size.round() as u32, cfg.height().round() as u32),
+                exclusive: -1,
+                margin: (at.1, 0, 0, at.0),
+                keyboard: KeyboardInteractivity::None,
+            },
+            Some(&out),
+        );
+        panel.scale120 = self.bar.scale120;
+        self.cat = Some(CatSurf { roamer, panel, sprites: None, timer: None, last: now, at, shown: None, region: None, dirty: true, origin, rub: (0.0, 0.0, None) });
+        self.cat_update(now);
+        self.cat_schedule(0.0);
+    }
+
+    /// (Re)arms the cat's timer to tick in `secs`; each tick says when the next is due
+    fn cat_schedule(&mut self, secs: f64) {
+        let Some(c) = self.cat.as_mut() else { return };
+        if let Some(t) = c.timer.take() {
+            self.handle.remove(t);
+        }
+        let token = self
+            .handle
+            .insert_source(Timer::from_duration(std::time::Duration::from_secs_f64(secs)), |_, _, app| match app.cat_tick() {
+                Some(d) => TimeoutAction::ToDuration(std::time::Duration::from_secs_f64(d)),
+                None => TimeoutAction::Drop,
+            })
+            .ok();
+        if let Some(c) = self.cat.as_mut() {
+            c.timer = token;
+        }
+    }
+
+    /// Where the pointer is, from the cat's output's corner; None when it's on another output
+    fn cat_pointer(&self) -> Option<(f32, f32)> {
+        let c = self.cat.as_ref()?;
+        let reply = hypr::request("cursorpos").ok()?;
+        let (x, y) = reply.trim().split_once(',')?;
+        let (x, y) = (x.trim().parse::<f64>().ok()? - c.origin.0, y.trim().parse::<f64>().ok()? - c.origin.1);
+        let (_, _, w, h) = c.roamer.area;
+        (x >= 0.0 && y >= 0.0 && x < w as f64 + 400.0 && y < h as f64 + 400.0).then_some((x as f32, y as f32))
+    }
+
+    fn cat_tick(&mut self) -> Option<f64> {
+        let now = self.secs();
+        // Hyprland is asked only while the cat cares where the pointer is
+        let pointer = if self.cat.as_ref()?.roamer.needs_pointer(now) { self.cat_pointer() } else { None };
+        let c = self.cat.as_mut()?;
+        let dt = (now - c.last).clamp(0.0, 0.25);
+        c.last = now;
+        let next = c.roamer.tick(now, dt, pointer);
+        self.cat_update(now);
+        Some(next)
+    }
+
+    /// Moves the surface to the cat and notes a new frame to draw
+    fn cat_update(&mut self, now: f64) {
+        let Some(c) = self.cat.as_mut() else { return };
+        let at = (c.roamer.pos.0.round() as i32, c.roamer.pos.1.round() as i32);
+        if at != c.at {
+            c.at = at;
+            c.panel.move_to(at.0, at.1);
+        }
+        let shown = (c.roamer.act, c.roamer.frame(now), c.roamer.left);
+        if c.shown != Some(shown) {
+            c.shown = Some(shown);
+            c.dirty = true;
+        }
+    }
+
+    fn draw_cat(&mut self) {
+        let Some(c) = self.cat.as_mut().filter(|c| c.dirty && c.panel.configured) else { return };
+        c.dirty = false;
+        let pw = c.panel.physical().0;
+        if c.sprites.as_ref().is_none_or(|s| s.width() != pw) {
+            c.sprites = Some(roamer::Sprites::new(pw));
+        }
+        let Some(sprites) = c.sprites.as_ref() else { return };
+        let (act, frame, left) = c.shown.unwrap_or((roamer::Act::Sleep, 0, false));
+        // the pointer goes to the cat only where the cat is; around it, to the windows under it
+        if c.region != Some((act, left, pw)) {
+            c.region = Some((act, left, pw));
+            let (x0, y0, x1, y1) = sprites.body(act, left);
+            let (w, h) = (c.panel.w as f32, c.panel.h as f32);
+            let r = ((x0 * w) as i32, (y0 * h) as i32, ((x1 - x0) * w).ceil() as i32, ((y1 - y0) * h).ceil() as i32);
+            c.panel.set_input(&self.g, r);
+        }
+        let pm = c.panel.canvas();
+        draw::clear(pm, draw::Rgba(0, 0, 0, 0));
+        sprites.draw(pm, act, frame, left);
+        c.panel.present(&self.g.shm);
+    }
+
+    /// Rubbing the pointer over the cat pets it; a click wakes it to play
+    fn cat_pointer_event(&mut self, ev: &PointerEvent) {
+        let now = self.secs();
+        let Some(c) = self.cat.as_mut() else { return };
+        let mut kick = false;
+        match ev.kind {
+            // while it runs it moves under the pointer by itself: that isn't rubbing
+            PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } if c.roamer.act != roamer::Act::Run => {
+                let p = ev.position;
+                let (t, dist, last) = c.rub;
+                let dist = if now - t > 0.5 { 0.0 } else { dist } + last.map_or(0.0, |q| (p.0 - q.0).hypot(p.1 - q.1));
+                if dist > 90.0 {
+                    c.roamer.rubbed(now);
+                    c.rub = (now, 0.0, Some(p));
+                    kick = true;
+                } else {
+                    c.rub = (now, dist, Some(p));
+                }
+            }
+            PointerEventKind::Leave { .. } => c.rub = (0.0, 0.0, None),
+            PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                c.roamer.poked(now);
+                kick = true;
+            }
+            _ => {}
+        }
+        if kick {
+            self.cat_update(now);
+            self.cat_schedule(0.0);
+        }
+    }
+}

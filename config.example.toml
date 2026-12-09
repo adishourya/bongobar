@@ -92,3 +92,13 @@ timeout = 5             # seconds, when the sender doesn't say
 max_toasts = 3
 toast_width = 360
 centre_width = 380
+
+[cat]
+# An orange cat that lives over your windows: it naps, wakes to run after the pointer (or off
+# somewhere), bats at the pointer once it catches up, and is petted when you rub the pointer
+# over it. Click it to wake it. `bongobar ipc cat hide|show|toggle|wake`.
+enabled = true
+size = 130              # width of its picture
+speed = 260             # running, pixels a second
+sleepiness = 0.5        # 0 to 1: how long it naps (20 s up to about 4 min)
+chase = 0.6             # 0 to 1: how often it goes after the pointer on waking

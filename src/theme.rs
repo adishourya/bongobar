@@ -61,6 +61,7 @@ struct File {
     battery: BatteryFile,
     critters: CrittersFile,
     notifications: NotifsFile,
+    cat: CatFile,
 }
 
 #[derive(Deserialize)]
@@ -325,6 +326,28 @@ impl Default for CrittersFile {
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
+struct CatFile {
+    /// The orange cat that roams the desktop
+    enabled: bool,
+    /// Width of its picture, logical pixels
+    size: f32,
+    /// Running speed, logical pixels a second
+    speed: f32,
+    /// 0 to 1: how long its naps are
+    sleepiness: f32,
+    /// 0 to 1: how often it goes after the pointer on waking (else it runs somewhere else)
+    chase: f32,
+}
+
+impl Default for CatFile {
+    fn default() -> Self {
+        let c = crate::roamer::Cfg::default();
+        CatFile { enabled: true, size: c.size, speed: c.speed, sleepiness: c.sleepiness, chase: c.chase }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct NotifsFile {
     /// "right" or "left": where toasts and the panel appear
     position: String,
@@ -404,6 +427,8 @@ pub struct Theme {
 
     pub notifs_left: bool,
     pub toast_timeout: std::time::Duration,
+    pub cat_enabled: bool,
+    pub cat: crate::roamer::Cfg,
     pub toasts_max: usize,
     pub toast_w: f32,
     pub centre_w: f32,
@@ -518,6 +543,13 @@ impl Theme {
 
             notifs_left: position(&f.notifications.position, "right", "left", "notifications.position")?,
             toast_timeout: std::time::Duration::from_secs_f32(f.notifications.timeout.clamp(0.5, 3600.0)),
+            cat_enabled: f.cat.enabled,
+            cat: crate::roamer::Cfg {
+                size: f.cat.size.clamp(40.0, 600.0),
+                speed: f.cat.speed.clamp(20.0, 3000.0),
+                sleepiness: f.cat.sleepiness.clamp(0.0, 1.0),
+                chase: f.cat.chase.clamp(0.0, 1.0),
+            },
             toasts_max: f.notifications.max_toasts.clamp(1, 10),
             toast_w: f.notifications.toast_width.clamp(200.0, 1200.0),
             centre_w: f.notifications.centre_width.clamp(200.0, 1200.0),

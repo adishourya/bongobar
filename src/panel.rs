@@ -3,7 +3,7 @@
 
 use smithay_client_toolkit::{
     compositor::CompositorState,
-    reexports::client::{protocol::wl_shm, protocol::wl_surface::WlSurface, Connection, Proxy, QueueHandle},
+    reexports::client::{protocol::wl_output::WlOutput, protocol::wl_shm, protocol::wl_surface::WlSurface, Connection, Proxy, QueueHandle},
     reexports::protocols::wp::{
         fractional_scale::v1::client::{
             wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
@@ -73,10 +73,15 @@ pub struct Panel {
 
 impl Panel {
     pub fn new(g: &Globals, qh: &QueueHandle<App>, spec: Spec) -> Self {
+        Self::new_on(g, qh, spec, None)
+    }
+
+    /// The same, on a given output (else the compositor picks)
+    pub fn new_on(g: &Globals, qh: &QueueHandle<App>, spec: Spec, output: Option<&WlOutput>) -> Self {
         let surface = g.compositor.create_surface(qh);
         let viewport = g.viewporter.get_viewport(&surface, qh, NoEvents);
         let frac = g.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, FracData(surface.clone())));
-        let layer = g.layer_shell.create_layer_surface(qh, surface, spec.layer, Some(spec.namespace), None);
+        let layer = g.layer_shell.create_layer_surface(qh, surface, spec.layer, Some(spec.namespace), output);
         layer.set_anchor(spec.anchor);
         layer.set_size(spec.size.0, spec.size.1);
         layer.set_exclusive_zone(spec.exclusive);
@@ -109,6 +114,15 @@ impl Panel {
     pub fn move_to(&self, x: i32, y: i32) {
         self.layer.set_margin(y, 0, 0, x);
         self.layer.commit();
+    }
+
+    /// Takes pointer input only inside (x, y, w, h), logical; elsewhere it goes to what's under.
+    /// Applies with the next commit.
+    pub fn set_input(&self, g: &Globals, (x, y, w, h): (i32, i32, i32, i32)) {
+        if let Ok(region) = smithay_client_toolkit::compositor::Region::new(&g.compositor) {
+            region.add(x, y, w, h);
+            self.surface().set_input_region(Some(region.wl_region()));
+        }
     }
 
     pub fn surface(&self) -> &WlSurface {
