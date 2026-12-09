@@ -8,7 +8,9 @@ GPU driver. Rust, one event loop, pure-Rust dependencies.
   own .svg/.png. The styles `numbers`, `dots`, `nixos` and `pacman` are ready-made.
 - **Clock** (centre by default): any `date` format; hover for the date.
 - **Right by default:** the docked bongo cat with words per minute, Wi-Fi, battery and the bell.
-- **Layout:** any item can go left, centre or right, in any order, or be left out.
+- **Layout:** the bar runs along the top, bottom, left or right edge (`bar.position`). Any item can
+  go left, centre or right (top, middle, bottom on a side bar), in any order, or be left out. On a
+  side bar items stack, the clock splits over two lines and hover details show in a tooltip.
 - **Notifications:** an `org.freedesktop.Notifications` server.
   - Toasts appear top-right.
   - `x-dunst-stack-tag`/`synchronous` notifications replace in place, and `int:value` draws a meter.

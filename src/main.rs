@@ -77,6 +77,8 @@ pub struct App {
     bar_dirty: bool,
     bar_hits: bar::Hits,
     bar_hover: Option<bar::Hit>,
+    /// The hover details of a bar on the left or right, beside it
+    tooltip: Option<Tooltip>,
     model: bar::Model,
     ws_dirty: bool,
     hypr_buf: Vec<u8>,
@@ -113,6 +115,12 @@ impl Popup {
 }
 
 /// A floating critter's surface; x, y and size are logical and mirror its saved Companion
+struct Tooltip {
+    panel: Panel,
+    text: String,
+    dirty: bool,
+}
+
 struct Floater {
     id: String,
     kind: String,
@@ -135,6 +143,7 @@ enum Drag {
 #[derive(Clone, Copy, PartialEq)]
 enum Surf {
     Bar,
+    Tooltip,
     Toasts,
     Centre,
     Floater(usize),
@@ -144,6 +153,8 @@ impl App {
     fn which(&self, s: &wl_surface::WlSurface) -> Option<Surf> {
         if self.bar.surface() == s {
             Some(Surf::Bar)
+        } else if self.tooltip.as_ref().is_some_and(|p| p.panel.surface() == s) {
+            Some(Surf::Tooltip)
         } else if self.toasts.as_ref().is_some_and(|p| p.panel.surface() == s) {
             Some(Surf::Toasts)
         } else if self.centre.as_ref().is_some_and(|p| p.panel.surface() == s) {
@@ -157,7 +168,7 @@ impl App {
         match which {
             Surf::Toasts => self.toasts.as_mut(),
             Surf::Centre => self.centre.as_mut(),
-            Surf::Bar | Surf::Floater(_) => None,
+            Surf::Bar | Surf::Tooltip | Surf::Floater(_) => None,
         }
     }
 
@@ -420,7 +431,7 @@ impl App {
     }
 
     fn tick_clock(&mut self) {
-        let (t, d) = (clock::format(&self.theme.clock_format), clock::format(&self.theme.date_format));
+        let (t, d) = (clock::format(self.theme.time_format()), clock::format(&self.theme.date_format));
         if t != self.model.time || d != self.model.date {
             self.model.time = t;
             self.model.date = d;
@@ -483,14 +494,16 @@ impl App {
                 _ => eprintln!("bongobar: font {:?} not found; keeping the old one", t.font),
             }
         }
-        if (t.height, t.bottom) != (old.height, old.bottom) {
-            self.bar.reshape(bar_anchor(t), (0, t.height), t.height as i32);
+        if (t.thickness(), t.edge) != (old.thickness(), old.edge) {
+            self.bar.reshape(bar_anchor(t), bar_size(t), t.thickness() as i32);
+            self.bar_hover = None;
+            self.tooltip = None;
         }
         if t.icon_font != old.icon_font {
             self.art.icon_font = icon_font(t);
         }
         self.art.forget_icons();
-        let moved = (t.notifs_left, t.bottom) != (old.notifs_left, old.bottom);
+        let moved = (t.notifs_left, t.bottom()) != (old.notifs_left, old.bottom());
         if let Ok(mut st) = self.notifs.lock() {
             st.default_timeout = Some(t.toast_timeout);
         }
@@ -535,6 +548,13 @@ impl App {
             }
             Some(w @ (Surf::Toasts | Surf::Centre)) => {
                 if let Some(p) = self.popup_mut(w)
+                    && p.panel.scale120 != scale120 {
+                        p.panel.scale120 = scale120;
+                        p.dirty = true;
+                    }
+            }
+            Some(Surf::Tooltip) => {
+                if let Some(p) = self.tooltip.as_mut()
                     && p.panel.scale120 != scale120 {
                         p.panel.scale120 = scale120;
                         p.dirty = true;
@@ -607,22 +627,89 @@ impl App {
         if self.bar_dirty && self.bar.configured {
             self.bar_dirty = false;
             let s = self.bar.scale();
-            let w = self.bar.w as f32;
+            let len = if self.theme.vertical() { self.bar.h } else { self.bar.w } as f32;
             let pm = self.bar.canvas();
             let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
-            self.bar_hits = bar::draw(&mut ctx, w, &self.model, self.bar_hover);
+            self.bar_hits = bar::draw(&mut ctx, len, &self.model, self.bar_hover);
             self.bar.present(&self.g.shm);
+            self.place_tooltip();
+        }
+        if let Some(p) = self.tooltip.as_mut().filter(|p| p.dirty && p.panel.configured) {
+            p.dirty = false;
+            let (s, w, h) = (p.panel.scale(), p.panel.w as f32, p.panel.h as f32);
+            let pm = p.panel.canvas();
+            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
+            bar::draw_tooltip(&mut ctx, w, h, &p.text);
+            p.panel.present(&self.g.shm);
+        }
+    }
+
+    /// Shows the hover details of a vertical bar in a tooltip beside the item, or takes it away
+    fn place_tooltip(&mut self) {
+        let t = &self.theme;
+        let want = t.vertical().then(|| {
+            let hover = self.bar_hover?;
+            let text = bar::detail(t, &self.model, Some(hover))?;
+            let (y0, y1) = self.bar_hits.span(hover)?;
+            Some((text, (y0 + y1) / 2.0))
+        });
+        let Some(Some((text, mid))) = want else {
+            self.tooltip = None;
+            return;
+        };
+        let s = self.bar.scale();
+        let tw = (self.text.width(&text, t.text_size * s) / s).ceil() as u32;
+        let (w, h) = (tw + 20, 28);
+        let top = (mid - h as f32 / 2.0).max(0.0).round() as i32;
+        let side = if t.edge == theme::Edge::Left { Anchor::LEFT } else { Anchor::RIGHT };
+        match self.tooltip.as_mut() {
+            Some(p) => {
+                p.panel.layer.set_margin(top, 6, 0, 6);
+                p.panel.resize(w, h);
+                p.panel.surface().commit();
+                if p.text != text {
+                    p.text = text;
+                    p.dirty = true;
+                }
+            }
+            None => {
+                let panel = Panel::new(
+                    &self.g,
+                    &self.qh,
+                    panel::Spec {
+                        namespace: "bongobar-tooltip",
+                        layer: Layer::Overlay,
+                        anchor: Anchor::TOP | side,
+                        size: (w, h),
+                        exclusive: 0,
+                        margin: (top, 6, 0, 6),
+                        keyboard: KeyboardInteractivity::None,
+                    },
+                );
+                self.tooltip = Some(Tooltip { panel, text, dirty: true });
+            }
         }
     }
 }
 
 fn bar_anchor(t: &theme::Theme) -> Anchor {
-    Anchor::LEFT | Anchor::RIGHT | if t.bottom { Anchor::BOTTOM } else { Anchor::TOP }
+    use theme::Edge;
+    match t.edge {
+        Edge::Top => Anchor::LEFT | Anchor::RIGHT | Anchor::TOP,
+        Edge::Bottom => Anchor::LEFT | Anchor::RIGHT | Anchor::BOTTOM,
+        Edge::Left => Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT,
+        Edge::Right => Anchor::TOP | Anchor::BOTTOM | Anchor::RIGHT,
+    }
+}
+
+/// The bar's requested size: its thickness across, the compositor's choice along
+fn bar_size(t: &theme::Theme) -> (u32, u32) {
+    if t.vertical() { (t.width, 0) } else { (0, t.height) }
 }
 
 /// Toasts: in the corner on the notifications' side, at the bar's edge of the screen
 fn toast_anchor(t: &theme::Theme) -> Anchor {
-    (if t.notifs_left { Anchor::LEFT } else { Anchor::RIGHT }) | if t.bottom { Anchor::BOTTOM } else { Anchor::TOP }
+    (if t.notifs_left { Anchor::LEFT } else { Anchor::RIGHT }) | if t.bottom() { Anchor::BOTTOM } else { Anchor::TOP }
 }
 
 /// The notification panel: full height on the notifications' side
@@ -647,7 +734,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
     let mut text = draw::Text::load(&font).expect("font");
     let net = sys::net();
     let model = bar::Model {
-        time: clock::format(&theme.clock_format),
+        time: clock::format(theme.time_format()),
         date: clock::format(&theme.date_format),
         ws: hypr::workspaces().unwrap_or_default(),
         battery: sys::battery(),
@@ -660,8 +747,9 @@ fn snapshot(path: &str, hover: Option<&str>) {
         wpm: 64,
     };
     let mut art = art::Art::new(icon_font(&theme));
-    let (w, s) = (2048.0_f32, 1.25_f32);
-    let mut pm = tiny_skia::Pixmap::new((w * s) as u32, (theme.height as f32 * s).ceil() as u32).expect("pixmap");
+    let s = 1.25_f32;
+    let (w, h, len) = if theme.vertical() { (theme.width as f32, 1000.0, 1000.0) } else { (2048.0, theme.height as f32, 2048.0) };
+    let mut pm = tiny_skia::Pixmap::new((w * s) as u32, (h * s).ceil() as u32).expect("pixmap");
     let hover = match hover {
         Some("clock") => Some(bar::Hit::Clock),
         Some("wifi") => Some(bar::Hit::Wifi),
@@ -672,8 +760,17 @@ fn snapshot(path: &str, hover: Option<&str>) {
         None => None,
     };
     let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
-    bar::draw(&mut ctx, w, &model, hover);
+    bar::draw(&mut ctx, len, &model, hover);
     pm.save_png(path).expect("png");
+    if theme.vertical()
+        && let Some(d) = bar::detail(&theme, &model, hover)
+    {
+        let tw = (text.width(&d, theme.text_size * s) / s).ceil() + 20.0;
+        let mut pm = tiny_skia::Pixmap::new((tw * s) as u32, (28.0 * s) as u32).expect("pixmap");
+        let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
+        bar::draw_tooltip(&mut ctx, tw, 28.0, &d);
+        pm.save_png(path.replace(".png", "-tooltip.png")).expect("png");
+    }
 
     // The popups, with made-up notifications, next to it
     let now = std::time::Instant::now();
@@ -761,8 +858,8 @@ fn main() {
             namespace: "bongobar",
             layer: Layer::Top,
             anchor: bar_anchor(&theme),
-            size: (0, theme.height),
-            exclusive: theme.height as i32,
+            size: bar_size(&theme),
+            exclusive: theme.thickness() as i32,
             margin: (0, 0, 0, 0),
             keyboard: KeyboardInteractivity::None,
         },
@@ -791,6 +888,7 @@ fn main() {
         bar_dirty: true,
         bar_hits: bar::Hits::default(),
         bar_hover: None,
+        tooltip: None,
         model: bar::Model::default(),
         ws_dirty: true,
         hypr_buf: Vec::new(),
@@ -955,6 +1053,8 @@ impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
         if &self.bar.layer == layer {
             self.exit = true;
+        } else if self.tooltip.as_ref().is_some_and(|p| &p.panel.layer == layer) {
+            self.tooltip = None;
         } else if self.centre.as_ref().is_some_and(|p| &p.panel.layer == layer) {
             self.centre = None;
         } else if self.toasts.as_ref().is_some_and(|p| &p.panel.layer == layer) {
@@ -974,6 +1074,12 @@ impl LayerShellHandler for App {
             }
             self.bar.configured = true;
             self.bar_dirty = true;
+            return;
+        }
+        if let Some(p) = self.tooltip.as_mut().filter(|p| &p.panel.layer == layer) {
+            (p.panel.w, p.panel.h) = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
+            p.panel.configured = true;
+            p.dirty = true;
             return;
         }
         for p in [self.toasts.as_mut(), self.centre.as_mut()].into_iter().flatten() {
@@ -1035,7 +1141,7 @@ impl PointerHandler for App {
                 Some(Surf::Bar) => self.bar_pointer(ev),
                 Some(w @ (Surf::Toasts | Surf::Centre)) => self.popup_pointer(w, ev),
                 Some(Surf::Floater(i)) => self.floater_pointer(i, ev),
-                None => {}
+                Some(Surf::Tooltip) | None => {}
             }
         }
     }
@@ -1045,7 +1151,7 @@ impl App {
     fn bar_pointer(&mut self, ev: &PointerEvent) {
         let hover = match ev.kind {
             PointerEventKind::Leave { .. } => None,
-            _ => self.bar_hits.at(ev.position.0 as f32),
+            _ => self.bar_hits.at(if self.theme.vertical() { ev.position.1 } else { ev.position.0 } as f32),
         };
         if hover != self.bar_hover {
             self.bar_hover = hover;

@@ -2,6 +2,9 @@
 //! lists, in order. Every item can measure itself (a dry run draws nothing), so a section is
 //! measured, placed, then drawn. Everything is in logical pixels, multiplied by the surface scale
 //! when drawn.
+//!
+//! A bar on the left or right runs the same sections down the screen (left at the top, right at
+//! the bottom), with each item in its stacked form; hover details go in a tooltip beside it.
 
 use tiny_skia::{PathBuilder, Pixmap};
 
@@ -29,7 +32,8 @@ pub struct Model {
 /// Clickable parts of the bar, in logical coordinates, filled in by the last draw.
 #[derive(Default, Clone)]
 pub struct Hits {
-    pub items: Vec<(Hit, f32, f32)>, // (what, x0, x1)
+    /// (what, start, end) along the bar: x across a horizontal bar, y down a vertical one
+    pub items: Vec<(Hit, f32, f32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,6 +52,11 @@ impl Hits {
     /// The most specific item under x: items pushed later sit on top
     pub fn at(&self, x: f32) -> Option<Hit> {
         self.items.iter().rev().find(|(_, a, b)| x >= *a && x < *b).map(|(h, _, _)| *h)
+    }
+
+    /// Where an item lies along the bar
+    pub fn span(&self, hit: Hit) -> Option<(f32, f32)> {
+        self.items.iter().find(|(h, _, _)| *h == hit).map(|(_, a, b)| (*a, *b))
     }
 }
 
@@ -144,7 +153,12 @@ impl Ctx<'_> {
     }
 }
 
-pub fn draw(c: &mut Ctx, w: f32, m: &Model, hover: Option<Hit>) -> Hits {
+/// Draws the bar; `len` is its length (its width, or its height when vertical)
+pub fn draw(c: &mut Ctx, len: f32, m: &Model, hover: Option<Hit>) -> Hits {
+    if c.theme.vertical() {
+        return draw_vertical(c, len, m, hover);
+    }
+    let w = len;
     let t = c.theme;
     draw::clear(c.pm, t.bg);
     let mut hits = Hits::default();
@@ -219,7 +233,7 @@ fn item(c: &mut Ctx, md: Module, m: &Model, hover: Option<Hit>, x: f32, hits: &m
     }
 }
 
-fn detail(t: &Theme, m: &Model, hover: Option<Hit>) -> Option<String> {
+pub fn detail(t: &Theme, m: &Model, hover: Option<Hit>) -> Option<String> {
     match hover {
         Some(Hit::Clock) => (t.date_on_hover && !m.date.is_empty()).then(|| m.date.clone()),
         Some(Hit::Wifi) => Some(match (&m.net, &m.ssid) {
@@ -471,7 +485,7 @@ fn ws_icon(c: &mut Ctx, icon: &Icon, id: i32, cx: f32, cy: f32, col: Rgba, paw: 
         Icon::Number => {
             let label = id.to_string();
             let tw = c.text_w(&label, t.ws_size);
-            c.text(&label, cx - tw / 2.0, 0.0, t.height as f32, t.ws_size, col);
+            c.text(&label, cx - tw / 2.0, cy - 10.0, 20.0, t.ws_size, col);
         }
         Icon::Dot => c.circle(cx, cy, sz * 0.22, col),
         Icon::Pellet => c.circle(cx, cy, sz * 0.12, col),
@@ -486,10 +500,10 @@ fn ws_icon(c: &mut Ctx, icon: &Icon, id: i32, cx: f32, cy: f32, col: Rgba, paw: 
             }
             if let Some(font) = c.art.icon_font.as_mut() {
                 let w = font.width(s, px * sc) / sc;
-                font.draw_centred_v(c.pm, s, (cx - w / 2.0) * sc, 0.0, t.height as f32 * sc, px * sc, col);
+                font.draw_centred_v(c.pm, s, (cx - w / 2.0) * sc, (cy - 10.0) * sc, 20.0 * sc, px * sc, col);
             } else {
                 let tw = c.text_w(s, px);
-                c.text(s, cx - tw / 2.0, 0.0, t.height as f32, px, col);
+                c.text(s, cx - tw / 2.0, cy - 10.0, 20.0, px, col);
             }
         }
         Icon::Nixos | Icon::NixosMono | Icon::Image(_) => {
@@ -560,5 +574,202 @@ fn ghost(c: &mut Ctx, cx: f32, cy: f32, r: f32, col: Rgba) {
     for ex in [cx - r * 0.33, cx + r * 0.33] {
         c.circle(ex, cy - r * 0.15, r * 0.24, white);
         c.circle(ex + r * 0.1, cy - r * 0.15, r * 0.12, pupil);
+    }
+}
+
+/// The hover details of a vertical bar, in their own small surface
+pub fn draw_tooltip(c: &mut Ctx, w: f32, h: f32, text: &str) {
+    let t = c.theme;
+    draw::clear(c.pm, Rgba(0, 0, 0, 0));
+    c.rounded(0.0, 0.0, w, h, 8.0, t.bg);
+    c.text(text, 10.0, 0.0, h, t.text_size, t.fg_dim);
+}
+
+// ---- the bar on the left or right ------------------------------------------------------------
+
+fn draw_vertical(c: &mut Ctx, h: f32, m: &Model, hover: Option<Hit>) -> Hits {
+    let t = c.theme;
+    draw::clear(c.pm, t.bg);
+    let mut hits = Hits::default();
+    for (mods, side) in [(&t.left, Side::Left), (&t.centre, Side::Centre), (&t.right, Side::Right)] {
+        let mut scratch = Hits::default();
+        c.dry = true;
+        let heights: Vec<f32> = mods.iter().map(|md| item_v(c, *md, m, hover, 0.0, &mut scratch)).collect();
+        c.dry = false;
+        let shown = heights.iter().filter(|h| **h > 0.0).count();
+        let total: f32 = heights.iter().sum::<f32>() + t.gap * shown.saturating_sub(1) as f32;
+        let mut y = match side {
+            Side::Left => t.padding,
+            Side::Centre => ((h - total) / 2.0).round(),
+            Side::Right => h - t.padding - total,
+        };
+        for (md, mh) in mods.iter().zip(heights) {
+            if mh > 0.0 {
+                item_v(c, *md, m, hover, y, &mut hits);
+                y += mh + t.gap;
+            }
+        }
+    }
+    hits
+}
+
+/// Draws one item in its stacked form from y down (or measures it); returns its height
+fn item_v(c: &mut Ctx, md: Module, m: &Model, hover: Option<Hit>, y: f32, hits: &mut Hits) -> f32 {
+    let w = c.theme.width as f32;
+    let (hit, h) = match md {
+        Module::Workspaces => return workspaces_v(c, m, hover, y, hits),
+        Module::Clock => (Hit::Clock, clock_v(c, m, hover, y)),
+        Module::Critters => (Hit::Cat, critters_v(c, m, hover, y)),
+        Module::Wifi => {
+            hover_pill_v(c, hover == Some(Hit::Wifi), y, 30.0);
+            let t = c.theme;
+            match m.net {
+                crate::sys::Net::Wifi(q) => wifi(c, w / 2.0, y + 21.0, q, t.fg, t.fg_faint),
+                crate::sys::Net::Wired => ethernet(c, w / 2.0, y + 15.0, t.fg),
+                crate::sys::Net::Offline => wifi(c, w / 2.0, y + 21.0, 0, t.fg_faint, t.fg_faint),
+            }
+            (Hit::Wifi, 30.0)
+        }
+        Module::Notifications => {
+            hover_pill_v(c, hover == Some(Hit::Notifs), y, 30.0);
+            let t = c.theme;
+            let (cx, cy) = (w / 2.0, y + 15.0);
+            bell(c, cx, cy, if m.dnd { t.fg_faint } else { t.fg });
+            if m.notif_count > 0 && !m.dnd {
+                c.circle(cx + 5.5, cy - 6.0, 3.0, t.urgent);
+            }
+            if m.dnd {
+                c.stroke(1.6, t.fg_faint, |pb, s| {
+                    pb.move_to((cx - 7.0) * s, (cy - 7.0) * s);
+                    pb.line_to((cx + 7.0) * s, (cy + 7.0) * s);
+                });
+            }
+            (Hit::Notifs, 30.0)
+        }
+        Module::Battery => {
+            let Some(b) = &m.battery else { return 0.0 };
+            let t = c.theme;
+            let col = battery_colour(t, b);
+            let label = if t.bat_percent { b.percent.to_string() } else { String::new() };
+            let bh = if label.is_empty() { 26.0 } else { 26.0 + t.text_size + 2.0 };
+            hover_pill_v(c, hover == Some(Hit::Battery), y, bh);
+            battery(c, w / 2.0 - 11.0, y + 13.0, b, col);
+            if !label.is_empty() {
+                let lw = c.text_w(&label, t.text_size - 1.0);
+                c.text(&label, (w - lw) / 2.0, y + 22.0, t.text_size + 2.0, t.text_size - 1.0, col);
+            }
+            (Hit::Battery, bh)
+        }
+    };
+    hits.items.push((hit, y, y + h));
+    h
+}
+
+fn hover_pill_v(c: &mut Ctx, on: bool, y: f32, h: f32) {
+    if on {
+        let col = c.theme.pill;
+        let w = c.theme.width as f32 - 8.0;
+        c.rounded(4.0, y + 1.0, w, h - 2.0, (w / 2.0).min(h / 2.0 - 1.0).min(12.0), col);
+    }
+}
+
+/// The time, one line per line of `clock.vertical_format`, each centred
+fn clock_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y: f32) -> f32 {
+    let t = c.theme;
+    let w = t.width as f32;
+    let lh = (t.clock_size * 1.25).round();
+    let lines: Vec<&str> = m.time.lines().collect();
+    let h = lines.len().max(1) as f32 * lh + 12.0;
+    hover_pill_v(c, hover == Some(Hit::Clock), y, h);
+    for (i, line) in lines.iter().enumerate() {
+        let lw = c.text_w(line, t.clock_size);
+        c.text(line, (w - lw) / 2.0, y + 6.0 + i as f32 * lh, lh, t.clock_size, t.clock);
+    }
+    h
+}
+
+/// The critters one under another, shrunk to the bar's width if need be, the typing speed under
+fn critters_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y: f32) -> f32 {
+    let t = c.theme;
+    let w = t.width as f32;
+    let size = t.critter_w.min(w - 6.0);
+    let ch = size * crate::art::ASPECT;
+    let ts = t.text_size - 2.0;
+    let wpm = if t.show_wpm { m.wpm.to_string() } else { String::new() };
+    let text_h = if wpm.is_empty() { 0.0 } else { ts + 4.0 };
+    let h = m.docked.len() as f32 * (ch + 2.0) + text_h + 10.0;
+    hover_pill_v(c, hover == Some(Hit::Cat), y, h);
+    let mut cy = y + 5.0;
+    let s = c.s;
+    for kind in &m.docked {
+        if !c.dry
+            && let Some(frame) = c.art.frame(kind, m.paw, (size * s).round() as u32)
+        {
+            crate::art::blit(c.pm, frame, ((w - size) / 2.0 * s).round() as i32, (cy * s).round() as i32);
+        }
+        cy += ch + 2.0;
+    }
+    if !wpm.is_empty() {
+        let col = if m.wpm > 0 { t.fg_dim } else { t.fg_faint };
+        let lw = c.text_w(&wpm, ts);
+        c.text(&wpm, (w - lw) / 2.0, cy, text_h, ts, col);
+    }
+    h
+}
+
+/// A column of workspace slots, the active one on a pill
+fn workspaces_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y0: f32, hits: &mut Hits) -> f32 {
+    let t = c.theme;
+    let w = t.width as f32;
+    let across = (t.height as f32 - 12.0).min(w - 8.0);
+    let last = m.ws.occupied.iter().copied().chain([m.ws.active]).max().unwrap_or(1).max(t.ws_shown);
+    let mut y = y0;
+    for id in 1..=last {
+        let active = id == m.ws.active;
+        let occupied = m.ws.occupied.contains(&id);
+        // a slot's height: as wide as a horizontal slot, and at least the icon
+        let h = if active { t.ws_active_w } else { t.ws_slot }.max(t.ws_icon_size + 4.0);
+        let pill = (active && t.ws_pill).then_some(t.ws_active).or((hover == Some(Hit::Workspace(id))).then_some(t.pill));
+        if let Some(col) = pill {
+            c.rounded((w - across) / 2.0, y + 1.0, across, h - 2.0, across / 2.0, col);
+        }
+        let (icon, col) = if active {
+            (&t.ws_icons[0], t.ws_active_text)
+        } else if occupied {
+            (&t.ws_icons[1], if t.ws_occupied_auto { ghost_colour(id) } else { t.ws_occupied })
+        } else {
+            (&t.ws_icons[2], t.ws_empty)
+        };
+        ws_icon(c, icon, id, w / 2.0, y + h / 2.0, col, m.paw);
+        hits.items.push((Hit::Workspace(id), y, y + h));
+        y += h;
+    }
+    hits.items.insert(0, (Hit::Workspaces, y0, y));
+    y - y0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A vertical bar stacks its sections: workspaces from the top, the right section at the bottom
+    #[test]
+    fn vertical_layout() {
+        let theme = Theme::parse("[bar]\nposition = \"left\"").unwrap();
+        let Some(font) = crate::theme::font_path(&theme.font) else { return };
+        let mut text = Text::load(&font).unwrap();
+        let mut art = crate::art::Art::new(None);
+        let mut pm = Pixmap::new(44, 900).unwrap();
+        let m = Model { time: "17\n22".into(), ws: crate::hypr::Workspaces { active: 2, occupied: vec![1] }, ..Default::default() };
+        let mut c = Ctx { pm: &mut pm, text: &mut text, s: 1.0, theme: &theme, art: &mut art, dry: false };
+        let hits = draw(&mut c, 900.0, &m, None);
+        let (w0, w1) = hits.span(Hit::Workspaces).unwrap();
+        assert_eq!(w0, theme.padding);
+        assert_eq!(hits.span(Hit::Workspace(1)).unwrap().0, w0);
+        assert!(w1 > w0 + 9.0 * theme.ws_slot);
+        let (c0, c1) = hits.span(Hit::Clock).unwrap();
+        assert!((c0 + c1 - 900.0).abs() < 2.0, "clock centred: {c0}..{c1}");
+        assert_eq!(hits.span(Hit::Notifs).unwrap().1, 900.0 - theme.padding);
+        assert_eq!(hits.at(c0 + 1.0), Some(Hit::Clock));
     }
 }

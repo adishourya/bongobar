@@ -8,14 +8,16 @@
 font = "Martian Grotesk"
 
 [bar]
-height = 34
-position = "top"        # or "bottom"
+position = "top"        # "top", "bottom", "left" or "right"
+height = 34             # thickness at the top or bottom
+width = 44              # thickness on the left or right
 padding = 8             # from the screen edges to the first and last item
 text_size = 13          # battery %, hover details
 
 [layout]
 # What sits where, in order, from: workspaces, clock, critters, wifi, battery, notifications.
-# Leave an item out to hide it.
+# Leave an item out to hide it. On a bar at the left or right, left is the top, centre the
+# middle and right the bottom; hover details show in a tooltip beside the bar.
 left   = ["workspaces"]
 centre = ["clock"]
 right  = ["critters", "wifi", "battery", "notifications"]
@@ -34,6 +36,7 @@ urgent     = "#d78890"  # critical notifications, the unread dot
 
 [clock]
 format = "%H:%M"            # strftime, as in `date +FORMAT`; with %S it ticks every second
+vertical_format = "%H\n%M"  # on a bar at the left or right: \n stacks the parts
 date_format = "%a %-d %b"
 size = 14
 date_on_hover = true
