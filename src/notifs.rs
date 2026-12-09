@@ -47,6 +47,8 @@ pub struct Store {
     pub list: Vec<Notif>,
     next_id: u32,
     pub dnd: bool,
+    /// For toasts whose sender leaves the time to us (the config's notifications.timeout)
+    pub default_timeout: Option<Duration>,
 }
 
 /// Why a notification closed, as the spec numbers them
@@ -185,11 +187,12 @@ impl Server {
         let value = hint_i32(&hints, "value").map(|v| v.clamp(0, 100));
         let icon = if app_icon.is_empty() { hint_str(&hints, "image-path").unwrap_or_default() } else { app_icon };
         let now = Instant::now();
+        let default_timeout = self.store.lock().ok().and_then(|s| s.default_timeout).unwrap_or(DEFAULT_TIMEOUT);
         let expires = match expire_timeout {
             0 => None,
             t if t > 0 => Some(now + Duration::from_millis(t as u64)),
             _ if urgency == 2 => None,
-            _ => Some(now + DEFAULT_TIMEOUT),
+            _ => Some(now + default_timeout),
         };
         let n = Notif {
             id: 0,

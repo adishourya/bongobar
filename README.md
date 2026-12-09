@@ -26,5 +26,7 @@ bongobar --snapshot out.png [clock|wifi|battery|notifs|cat|<workspace>]
                              draw the bar and the popups to PNGs, without Wayland
 ```
 
-The font is Martian Grotesk via `fc-match`, or `$BONGOBAR_FONT`. Build with
+Settings live in `~/.config/bongobar/config.toml` and apply the moment you save it;
+`bongobar --default-config` prints every key with its default (also `config.example.toml`).
+Build with
 `nix-shell --run 'cargo build --release'`. Nix: `package.nix`.

@@ -1,0 +1,60 @@
+# bongobar settings: ~/.config/bongobar/config.toml
+#
+# Every key is optional and these are the defaults. Save the file and the bar redraws at once;
+# a mistake shows as a notification and the bar keeps its last good settings.
+# Colours are "#rrggbb" or "#rrggbbaa". Sizes are in logical pixels.
+
+# A font family (as fc-match knows it) or a path to a .ttf / .otf
+font = "Martian Grotesk"
+
+[bar]
+height = 34
+position = "top"        # or "bottom"
+padding = 8             # from the screen edges to the first and last item
+text_size = 13          # battery %, hover details
+
+[colours]
+background = "#0e0e0e"
+pill       = "#202020"  # behind hovered items and notification cards
+pill_hover = "#3b3b3b"
+text       = "#e5e5e5"
+text_dim   = "#ababab"
+text_faint = "#767676"
+accent     = "#c7c7c7"
+on_accent  = "#404040"  # text on the accent
+urgent     = "#d78890"  # critical notifications, the unread dot
+
+[clock]
+format = "%H:%M"            # strftime, as in `date +FORMAT`; with %S it ticks every second
+date_format = "%a %-d %b"
+size = 14
+date_on_hover = true
+# colour = "#e5e5e5"        # default: colours.text
+
+[workspaces]
+shown = 10              # always shown; higher ones appear while in use
+slot_width = 24
+active_width = 36
+size = 13
+# active      = "#c7c7c7"   # the active pill; default: colours.accent
+# active_text = "#404040"   # default: colours.on_accent
+# occupied    = "#e5e5e5"   # has windows; default: colours.text
+# empty       = "#767676"   # default: colours.text_faint
+
+[battery]
+low_at = 15             # percent, on battery, at or below which it turns `low`
+show_percent = true
+# normal   = "#e5e5e5"      # default: colours.text
+# charging = "#e5e5e5"      # default: colours.text
+# plugged  = "#e5e5e5"      # on power but not charging (full); default: colours.text
+# low      = "#d78890"      # default: colours.urgent
+
+[critters]
+bar_size = 38           # width of a critter docked in the bar
+show_wpm = true
+
+[notifications]
+timeout = 5             # seconds, when the sender doesn't say
+max_toasts = 3
+toast_width = 360
+centre_width = 380

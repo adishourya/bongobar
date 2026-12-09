@@ -66,6 +66,9 @@ pub struct App {
 
     text: draw::Text,
     theme: theme::Theme,
+    /// The config file's text as last read, so repeated events for one save are ignored
+    config_text: Option<String>,
+    clock_timer: Option<RegistrationToken>,
     art: art::Art,
     critters: critters::Critters,
     paw_timer: bool,
@@ -193,11 +196,12 @@ impl App {
 
         let s = self.bar.scale();
         // Toasts
-        let shown: Vec<_> = toasts.into_iter().take(popup::TOASTS_MAX).collect();
+        let shown: Vec<_> = toasts.into_iter().take(self.theme.toasts_max).collect();
         if shown.is_empty() {
             self.toasts = None;
         } else {
-            let w = popup::TOAST_W - 2.0 * popup::EDGE;
+            let toast_w = self.theme.toast_w;
+            let w = toast_w - 2.0 * popup::EDGE;
             let cards: Vec<_> = shown.iter().map(|n| popup::card(&mut self.text, s, n, w, 3)).collect();
             let h = popup::toasts_height(&cards).ceil() as u32;
             let p = self.toasts.get_or_insert_with(|| {
@@ -208,7 +212,7 @@ impl App {
                         namespace: "bongobar-toasts",
                         layer: Layer::Overlay,
                         anchor: Anchor::TOP | Anchor::RIGHT,
-                        size: (popup::TOAST_W as u32, h),
+                        size: (toast_w as u32, h),
                         exclusive: 0,
                         margin: (8, 8, 0, 0),
                         keyboard: KeyboardInteractivity::None,
@@ -218,14 +222,15 @@ impl App {
             if !p.panel.configured && p.cards.is_empty() {
                 p.panel.scale120 = self.bar.scale120;
             }
-            p.panel.resize(popup::TOAST_W as u32, h);
+            p.panel.resize(toast_w as u32, h);
             p.cards = cards;
             p.dirty = true;
         }
 
         // Centre
         if let Some(p) = self.centre.as_mut() {
-            let w = popup::CENTRE_W - 2.0 * 14.0;
+            let w = self.theme.centre_w - 2.0 * 14.0;
+            p.panel.resize(self.theme.centre_w as u32, 0);
             p.cards = history.iter().map(|n| popup::card(&mut self.text, s, n, w, 6)).collect();
             p.dirty = true;
         }
@@ -302,6 +307,7 @@ impl App {
             return;
         }
         let scale120 = self.bar.scale120;
+        let centre_w = self.theme.centre_w as u32;
         self.centre = open.then(|| {
             let mut p = Popup::new(Panel::new(
                 &self.g,
@@ -310,7 +316,7 @@ impl App {
                     namespace: "bongobar-centre",
                     layer: Layer::Top,
                     anchor: Anchor::TOP | Anchor::RIGHT | Anchor::BOTTOM,
-                    size: (popup::CENTRE_W as u32, 0),
+                    size: (centre_w, 0),
                     exclusive: 0,
                     margin: (8, 8, 8, 0),
                     keyboard: KeyboardInteractivity::Exclusive,
@@ -414,13 +420,97 @@ impl App {
     }
 
     fn tick_clock(&mut self) {
-        let n = clock::now();
-        let (t, d) = (clock::hhmm(&n), clock::date(&n));
+        let (t, d) = (clock::format(&self.theme.clock_format), clock::format(&self.theme.date_format));
         if t != self.model.time || d != self.model.date {
             self.model.time = t;
             self.model.date = d;
             self.bar_dirty = true;
         }
+    }
+
+    /// Reads the config file again after it changed; a broken one is reported as a notification
+    /// and the last good settings stay.
+    fn reload_config(&mut self) {
+        let text = std::fs::read_to_string(theme::config_path()).unwrap_or_default();
+        if self.config_text.as_ref() == Some(&text) {
+            return;
+        }
+        self.config_text = Some(text.clone());
+        match theme::Theme::parse(&text) {
+            Ok(t) => self.apply_theme(t),
+            Err(e) => self.config_error(&e),
+        }
+    }
+
+    fn config_error(&mut self, e: &str) {
+        eprintln!("bongobar: {}: {e}", theme::config_path().display());
+        let n = notifs::Notif {
+            id: 0,
+            app: "bongobar".into(),
+            summary: "Config not applied".into(),
+            // toml's message: "… at line 2, column 1", the line drawn, then what is wrong
+            body: {
+                let first = e.lines().next().unwrap_or(e).replace("TOML parse error ", "");
+                let last = e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+                if last == e.lines().next().unwrap_or("") { first } else { format!("{last} ({first})") }
+            },
+            icon: String::new(),
+            urgency: 1,
+            actions: vec![],
+            value: None,
+            tag: Some("bongobar-config".into()),
+            transient: true,
+            expires: Some(std::time::Instant::now() + std::time::Duration::from_secs(8)),
+            toast: true,
+            at: std::time::Instant::now(),
+        };
+        if let Ok(mut st) = self.notifs.lock() {
+            st.notify(n, 0);
+        }
+        self.notif_dirty = true;
+    }
+
+    /// Switches to new settings, redoing only what they touch.
+    fn apply_theme(&mut self, t: theme::Theme) {
+        if t == self.theme {
+            return;
+        }
+        let old = std::mem::replace(&mut self.theme, t);
+        let t = &self.theme;
+        if t.font != old.font {
+            match theme::font_path(&t.font).map(|p| draw::Text::load(&p)) {
+                Some(Ok(text)) => self.text = text,
+                _ => eprintln!("bongobar: font {:?} not found; keeping the old one", t.font),
+            }
+        }
+        if (t.height, t.bottom) != (old.height, old.bottom) {
+            self.bar.reshape(bar_anchor(t), (0, t.height), t.height as i32);
+        }
+        if let Ok(mut st) = self.notifs.lock() {
+            st.default_timeout = Some(t.toast_timeout);
+        }
+        if t.clock_has_seconds() != old.clock_has_seconds() {
+            self.start_clock();
+        }
+        self.tick_clock();
+        self.bar_dirty = true;
+        self.notif_dirty = true;
+        self.floaters.iter_mut().for_each(|f| f.dirty = true);
+    }
+
+    /// (Re)starts the clock timer: every minute, or every second when the format shows seconds.
+    fn start_clock(&mut self) {
+        if let Some(t) = self.clock_timer.take() {
+            self.handle.remove(t);
+        }
+        let secs = self.theme.clock_has_seconds();
+        self.clock_timer = self
+            .handle
+            .insert_source(Timer::from_duration(clock::until_next(secs)), move |_, _, app| {
+                app.tick_clock();
+                TimeoutAction::ToDuration(clock::until_next(secs))
+            })
+            .ok();
     }
 
     pub fn scale_changed(&mut self, surface: &wl_surface::WlSurface, scale120: u32, _qh: &QueueHandle<Self>) {
@@ -481,7 +571,7 @@ impl App {
         if drew {
             // a resize rasterises every size it passes through; keep only the ones on screen
             let mut keep: Vec<u32> = self.floaters.iter().map(|f| (f.panel.w as f32 * f.panel.scale()).round() as u32).collect();
-            keep.push((bar::CRITTER_W * self.bar.scale()).round() as u32);
+            keep.push((self.theme.critter_w * self.bar.scale()).round() as u32);
             self.art.forget_sizes_except(&keep);
         }
         if let Some(p) = self.toasts.as_mut().filter(|p| p.dirty && p.panel.configured) {
@@ -514,17 +604,23 @@ impl App {
     }
 }
 
+fn bar_anchor(t: &theme::Theme) -> Anchor {
+    Anchor::LEFT | Anchor::RIGHT | if t.bottom { Anchor::BOTTOM } else { Anchor::TOP }
+}
+
 /// `bongobar --snapshot out.png [hover]`: draws the bar offscreen with live data and writes a PNG,
 /// without connecting to Wayland. For checking the look without touching the desktop.
 fn snapshot(path: &str, hover: Option<&str>) {
-    let font = theme::font_path().expect("font");
+    let theme = theme::Theme::load().unwrap_or_else(|e| {
+        eprintln!("bongobar: {e}");
+        theme::Theme::default()
+    });
+    let font = theme::font_path(&theme.font).expect("font");
     let mut text = draw::Text::load(&font).expect("font");
-    let theme = theme::Theme::default();
-    let n = clock::now();
     let net = sys::net();
     let model = bar::Model {
-        time: clock::hhmm(&n),
-        date: clock::date(&n),
+        time: clock::format(&theme.clock_format),
+        date: clock::format(&theme.date_format),
         ws: hypr::workspaces().unwrap_or_default(),
         battery: sys::battery(),
         ssid: if matches!(net, sys::Net::Wifi(_)) { sys::ssid() } else { None },
@@ -537,7 +633,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
     };
     let mut art = art::Art::default();
     let (w, s) = (2048.0_f32, 1.25_f32);
-    let mut pm = tiny_skia::Pixmap::new((w * s) as u32, (bar::HEIGHT as f32 * s).ceil() as u32).expect("pixmap");
+    let mut pm = tiny_skia::Pixmap::new((w * s) as u32, (theme.height as f32 * s).ceil() as u32).expect("pixmap");
     let hover = match hover {
         Some("clock") => Some(bar::Hit::Clock),
         Some("wifi") => Some(bar::Hit::Wifi),
@@ -573,15 +669,15 @@ fn snapshot(path: &str, hover: Option<&str>) {
         mk(2, "Firefox", "Download finished", "thesis-draft-v7-final-final.pdf has finished downloading to ~/Downloads", 1, None),
         mk(1, "Battery", "Battery low", "15% left. Plug in soon.", 2, None),
     ];
-    let tw = popup::TOAST_W - 2.0 * popup::EDGE;
+    let tw = theme.toast_w - 2.0 * popup::EDGE;
     let cards: Vec<_> = list.iter().map(|n| popup::card(&mut text, s, n, tw, 3)).collect();
     let th = popup::toasts_height(&cards);
-    let mut pm = tiny_skia::Pixmap::new((popup::TOAST_W * s) as u32, (th * s).ceil() as u32).expect("pixmap");
+    let mut pm = tiny_skia::Pixmap::new((theme.toast_w * s) as u32, (th * s).ceil() as u32).expect("pixmap");
     let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art };
-    popup::draw_toasts(&mut ctx, popup::TOAST_W, &cards, Some(popup::PopHit::Close(2)));
+    popup::draw_toasts(&mut ctx, theme.toast_w, &cards, Some(popup::PopHit::Close(2)));
     pm.save_png(path.replace(".png", "-toasts.png")).expect("png");
 
-    let (cw, ch) = (popup::CENTRE_W, 600.0);
+    let (cw, ch) = (theme.centre_w, 600.0);
     let cards: Vec<_> = list.iter().map(|n| popup::card(&mut text, s, n, cw - 28.0, 6)).collect();
     let mut pm = tiny_skia::Pixmap::new((cw * s) as u32, (ch * s) as u32).expect("pixmap");
     let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art };
@@ -597,8 +693,12 @@ fn main() {
             return;
         }
         Some("ipc") => std::process::exit(ipc::client(&args[2..])),
+        Some("--default-config") => {
+            print!("{}", theme::EXAMPLE);
+            return;
+        }
         Some("-h" | "--help") => {
-            println!("bongobar            run the bar\nbongobar ipc <cmd>  {}", ipc::HELP);
+            println!("bongobar            run the bar\nbongobar ipc <cmd>  {}\nbongobar --default-config   print the documented default config\n\nSettings: {}", ipc::HELP, theme::config_path().display());
             return;
         }
         _ => {}
@@ -619,7 +719,11 @@ fn main() {
         fractional: globals.bind(&qh, 1..=1, NoEvents).ok(),
     };
 
-    let font = theme::font_path().expect("no font found (set BONGOBAR_FONT)");
+    let (theme, config_err) = match theme::Theme::load() {
+        Ok(t) => (t, None),
+        Err(e) => (theme::Theme::default(), Some(e)),
+    };
+    let font = theme::font_path(&theme.font).expect("no font found");
     let text = draw::Text::load(&font).expect("font");
 
     let bar = Panel::new(
@@ -628,9 +732,9 @@ fn main() {
         Spec {
             namespace: "bongobar",
             layer: Layer::Top,
-            anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
-            size: (0, bar::HEIGHT),
-            exclusive: bar::HEIGHT as i32,
+            anchor: bar_anchor(&theme),
+            size: (0, theme.height),
+            exclusive: theme.height as i32,
             margin: (0, 0, 0, 0),
             keyboard: KeyboardInteractivity::None,
         },
@@ -649,7 +753,9 @@ fn main() {
         qh: qh.clone(),
         handle: handle.clone(),
         text,
-        theme: theme::Theme::default(),
+        config_text: std::fs::read_to_string(theme::config_path()).ok(),
+        clock_timer: None,
+        theme,
         art: art::Art::default(),
         critters: critters::Critters::load(),
         paw_timer: false,
@@ -671,18 +777,31 @@ fn main() {
         floaters_dirty: true,
         exit: false,
     };
+    if let Ok(mut st) = app.notifs.lock() {
+        st.default_timeout = Some(app.theme.toast_timeout);
+    }
+    if let Some(e) = config_err {
+        app.config_error(&e);
+    }
     app.tick_clock();
     app.tick_sys();
     app.sync_critters();
 
     WaylandSource::new(conn, queue).insert(handle.clone()).expect("wayland source");
 
-    handle
-        .insert_source(Timer::from_duration(clock::until_next_minute()), |_, _, app| {
-            app.tick_clock();
-            TimeoutAction::ToDuration(clock::until_next_minute())
-        })
-        .expect("clock timer");
+    app.start_clock();
+
+    // The config file: reload whenever it is saved
+    if let Some(fd) = theme::watch() {
+        handle
+            .insert_source(Generic::new(fd, Interest::READ, Mode::Level), |_, fd, app| {
+                theme::drain(fd.as_ref());
+                theme::rewatch(fd.as_ref());
+                app.reload_config();
+                Ok(PostAction::Continue)
+            })
+            .expect("config watch");
+    }
 
     handle
         .insert_source(Timer::from_duration(SYS_EVERY), |_, _, app| {

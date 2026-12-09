@@ -6,8 +6,6 @@ use tiny_skia::{PathBuilder, Pixmap};
 use crate::draw::{self, Rgba, Text};
 use crate::theme::Theme;
 
-pub const HEIGHT: u32 = 34;
-
 /// What the bar shows; the rest of the program fills it in.
 #[derive(Default)]
 pub struct Model {
@@ -25,9 +23,6 @@ pub struct Model {
     pub paw: crate::art::Paw,
     pub wpm: u32,
 }
-
-/// How many workspace slots the strip always shows (more appear if a higher one is in use)
-pub const WS_SHOWN: i32 = 10;
 
 /// Clickable parts of the bar, in logical coordinates, filled in by the last draw.
 #[derive(Default, Clone)]
@@ -123,25 +118,23 @@ pub fn draw(c: &mut Ctx, w: f32, m: &Model, hover: Option<Hit>) -> Hits {
     let t = c.theme;
     draw::clear(c.pm, t.bg);
     let mut hits = Hits::default();
-    let h = HEIGHT as f32;
+    let h = t.height as f32;
 
     workspaces(c, m, hover, &mut hits);
 
     // Centre: the time
-    let px = 14.0;
+    let px = t.clock_size;
     let tw = c.text_w(&m.time, px);
     let pad = 12.0;
     let cx = (w - tw) / 2.0;
     if hover == Some(Hit::Clock) {
         c.rounded(cx - pad, 5.0, tw + pad * 2.0, h - 10.0, (h - 10.0) / 2.0, t.pill);
     }
-    let fg = t.fg;
-    c.text(&m.time, cx, 0.0, h, px, fg);
+    c.text(&m.time, cx, 0.0, h, px, t.clock);
     hits.items.push((Hit::Clock, cx - pad, cx + tw + pad));
-    if hover == Some(Hit::Clock) {
-        let dw = c.text_w(&m.date, 13.0);
-        let col = t.fg_dim;
-        c.text(&m.date, cx - pad - 10.0 - dw, 0.0, h, 13.0, col);
+    if hover == Some(Hit::Clock) && t.date_on_hover && !m.date.is_empty() {
+        let dw = c.text_w(&m.date, t.text_size);
+        c.text(&m.date, cx - pad - 10.0 - dw, 0.0, h, t.text_size, t.fg_dim);
     }
 
     right(c, w, m, hover, &mut hits);
@@ -152,9 +145,10 @@ pub fn draw(c: &mut Ctx, w: f32, m: &Model, hover: Option<Hit>) -> Hits {
 /// shows its details as text just left of the group.
 fn right(c: &mut Ctx, w: f32, m: &Model, hover: Option<Hit>, hits: &mut Hits) {
     let t = c.theme;
-    let h = HEIGHT as f32;
+    let h = t.height as f32;
+    let ts = t.text_size;
     let cy = h / 2.0;
-    let mut x = w - 8.0;
+    let mut x = w - t.padding;
 
     // Notifications: a bell, with a dot when something is waiting; crossed out in do-not-disturb
     let bw = 30.0;
@@ -175,16 +169,17 @@ fn right(c: &mut Ctx, w: f32, m: &Model, hover: Option<Hit>, hits: &mut Hits) {
 
     // Battery: an outline filled to the charge, the percentage beside it
     if let Some(b) = &m.battery {
-        let label = format!("{}%", b.percent);
-        let lw = c.text_w(&label, 13.0);
+        let label = if t.bat_percent { format!("{}%", b.percent) } else { String::new() };
+        let lw = if label.is_empty() { -6.0 } else { c.text_w(&label, ts) };
         let iw = 22.0;
         let bw = iw + 6.0 + lw + 16.0;
         x -= bw;
         hover_pill(c, hover == Some(Hit::Battery), x, bw);
-        let low = b.percent <= 15 && !b.plugged;
-        battery(c, x + 8.0, cy, b, if low { t.urgent } else { t.fg });
-        let col = if low { t.urgent } else { t.fg };
-        c.text(&label, x + 8.0 + iw + 6.0, 0.0, h, 13.0, col);
+        let col = battery_colour(t, b);
+        battery(c, x + 8.0, cy, b, col);
+        if !label.is_empty() {
+            c.text(&label, x + 8.0 + iw + 6.0, 0.0, h, ts, col);
+        }
         hits.items.push((Hit::Battery, x, x + bw));
     }
 
@@ -200,24 +195,27 @@ fn right(c: &mut Ctx, w: f32, m: &Model, hover: Option<Hit>, hits: &mut Hits) {
     hits.items.push((Hit::Wifi, x, x + nw));
 
     // The critters sitting in the bar, then the typing speed
-    let wpm = format!("{} wpm", m.wpm);
-    let ww = c.text_w(&wpm, 12.0);
-    let cw = m.docked.len() as f32 * (CRITTER_W + 2.0) + ww + 18.0;
+    let wpm = if t.show_wpm { format!("{} wpm", m.wpm) } else { String::new() };
+    let ww = if wpm.is_empty() { -4.0 } else { c.text_w(&wpm, ts - 1.0) };
+    let cw_ = t.critter_w;
+    let cw = m.docked.len() as f32 * (cw_ + 2.0) + ww + 18.0;
     x -= cw;
     hover_pill(c, hover == Some(Hit::Cat), x, cw);
     let mut cx = x + 8.0;
     for kind in &m.docked {
         let s = c.s;
-        let pw = (CRITTER_W * s).round() as u32;
-        let ph = (CRITTER_W * crate::art::ASPECT * s).round() as i32;
+        let pw = (cw_ * s).round() as u32;
+        let ph = (cw_ * crate::art::ASPECT * s).round() as i32;
         let top = ((h * s - ph as f32) / 2.0).round() as i32;
         if let Some(frame) = c.art.frame(kind, m.paw, pw) {
             crate::art::blit(c.pm, frame, (cx * s).round() as i32, top);
         }
-        cx += CRITTER_W + 2.0;
+        cx += cw_ + 2.0;
     }
-    let col = if m.wpm > 0 { t.fg_dim } else { t.fg_faint };
-    c.text(&wpm, cx + 2.0, 0.0, h, 12.0, col);
+    if !wpm.is_empty() {
+        let col = if m.wpm > 0 { t.fg_dim } else { t.fg_faint };
+        c.text(&wpm, cx + 2.0, 0.0, h, ts - 1.0, col);
+    }
     hits.items.push((Hit::Cat, x, x + cw));
     let group_left = x;
 
@@ -248,18 +246,27 @@ fn right(c: &mut Ctx, w: f32, m: &Model, hover: Option<Hit>, hits: &mut Hits) {
         _ => None,
     };
     if let Some(d) = detail {
-        let dw = c.text_w(&d, 13.0);
-        let col = t.fg_dim;
-        c.text(&d, group_left - 8.0 - dw, 0.0, h, 13.0, col);
+        let dw = c.text_w(&d, ts);
+        c.text(&d, group_left - 8.0 - dw, 0.0, h, ts, t.fg_dim);
     }
 }
 
-/// A docked critter's width in the bar (logical px); its height follows the artwork
-pub const CRITTER_W: f32 = 38.0;
+/// Low (on battery, at or under the threshold), charging, plugged in and full, or normal
+pub fn battery_colour(t: &Theme, b: &crate::sys::Battery) -> Rgba {
+    if b.charging {
+        t.bat_charging
+    } else if b.plugged {
+        t.bat_plugged
+    } else if b.percent <= t.bat_low_at {
+        t.bat_low
+    } else {
+        t.bat_normal
+    }
+}
 
 fn hover_pill(c: &mut Ctx, on: bool, x: f32, w: f32) {
     if on {
-        let h = HEIGHT as f32 - 10.0;
+        let h = c.theme.height as f32 - 10.0;
         let col = c.theme.pill;
         c.rounded(x + 1.0, 5.0, w - 2.0, h, h / 2.0, col);
     }
@@ -329,29 +336,29 @@ fn bell(c: &mut Ctx, cx: f32, cy: f32, col: Rgba) {
 /// ones faint.
 fn workspaces(c: &mut Ctx, m: &Model, hover: Option<Hit>, hits: &mut Hits) {
     let t = c.theme;
-    let h = HEIGHT as f32;
-    let px = 13.0;
-    let slot = 24.0;
+    let h = t.height as f32;
+    let px = t.ws_size;
+    let slot = t.ws_slot;
     let pill_h = h - 12.0;
-    let last = m.ws.occupied.iter().copied().chain([m.ws.active]).max().unwrap_or(1).max(WS_SHOWN);
-    let x0 = 8.0;
+    let last = m.ws.occupied.iter().copied().chain([m.ws.active]).max().unwrap_or(1).max(t.ws_shown);
+    let x0 = t.padding;
     let mut x = x0;
     for id in 1..=last {
         let label = id.to_string();
         let active = id == m.ws.active;
         let occupied = m.ws.occupied.contains(&id);
-        let w = if active { slot + 12.0 } else { slot };
+        let w = if active { t.ws_active_w } else { slot };
         if active {
-            c.rounded(x + 1.0, 6.0, w - 2.0, pill_h, pill_h / 2.0, t.accent);
+            c.rounded(x + 1.0, 6.0, w - 2.0, pill_h, pill_h / 2.0, t.ws_active);
         } else if hover == Some(Hit::Workspace(id)) {
             c.rounded(x + 1.0, 6.0, w - 2.0, pill_h, pill_h / 2.0, t.pill);
         }
         let col = if active {
-            t.on_accent
+            t.ws_active_text
         } else if occupied {
-            t.fg
+            t.ws_occupied
         } else {
-            t.fg_faint
+            t.ws_empty
         };
         let tw = c.text_w(&label, px);
         c.text(&label, x + (w - tw) / 2.0, 0.0, h, px, col);

@@ -6,9 +6,6 @@ use crate::bar::Ctx;
 use crate::draw::{self, Rgba, Text};
 use crate::notifs::Notif;
 
-pub const TOAST_W: f32 = 360.0;
-pub const TOASTS_MAX: usize = 3;
-pub const CENTRE_W: f32 = 380.0;
 /// Space around the cards on the toast surface (room for nothing else: the surface is clear)
 pub const EDGE: f32 = 0.0;
 const PAD: f32 = 14.0;

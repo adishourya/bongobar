@@ -96,6 +96,15 @@ impl Panel {
         }
     }
 
+    /// Changes where a surface sits and how big it is; drawing waits for the configure.
+    pub fn reshape(&mut self, anchor: Anchor, size: (u32, u32), exclusive: i32) {
+        self.layer.set_anchor(anchor);
+        self.layer.set_size(size.0, size.1);
+        self.layer.set_exclusive_zone(exclusive);
+        self.layer.commit();
+        self.configured = false;
+    }
+
     /// Moves a surface anchored top-left to (x, y) logical, from the output's corner.
     pub fn move_to(&self, x: i32, y: i32) {
         self.layer.set_margin(y, 0, 0, x);
