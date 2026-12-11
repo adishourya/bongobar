@@ -46,6 +46,7 @@ date_on_hover = true
 # A starting point for what the slots show; the keys below change any part of it:
 #   "numbers"  numbers, the active one on an accent pill
 #   "dots"     a dot for the active and busy ones, a ring for empty ones
+#   "dashes"   a long accent dash for the active one, dashes for busy ones, dots for empty ones
 #   "nixos"    the NixOS logo for the active one, numbers for busy ones, dots for empty ones
 #   "pacman"   Pac-Man for the active one (he chomps as you type), ghosts for busy ones, pellets
 #              for empty ones
@@ -56,8 +57,8 @@ active_width = 36
 size = 13               # numbers and text icons
 icon_size = 16          # shapes and pictures
 
-# What each slot shows: "number", "dot", "ring", "pellet", "pacman", "ghost", "nixos",
-# "nixos-mono" (the logo in the slot's colour), "none", any text ("●", "★", a Nerd Font glyph),
+# What each slot shows: "number", "dot", "ring", "pellet", "dash", "long-dash", "pacman", "ghost",
+# "nixos", "nixos-mono" (the logo in the slot's colour), "none", any text ("●", "★", a Nerd Font glyph),
 # or the path of an .svg or .png
 # active_icon   = "number"
 # occupied_icon = "number"  # has windows

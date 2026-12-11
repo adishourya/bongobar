@@ -1,7 +1,16 @@
 # bongobar
 
-A bar for Hyprland, drawn on the CPU into shared-memory buffers: no GL, so it never loads the
+A Wayland bar, drawn on the CPU into shared-memory buffers: no GL, so it never loads the
 GPU driver. Rust, one event loop, pure-Rust dependencies.
+
+It runs on Hyprland and on other compositors with layer-shell, such as labwc, sway and river.
+- **Workspaces.** Under Hyprland they come from its own sockets. Elsewhere they come over the
+  standard ext-workspace-v1 protocol, which labwc offers since 0.8.3. That protocol doesn't say
+  which workspaces have windows, so the strip shows only which one is active.
+- **The roaming cat.** Under Hyprland it can find the pointer anywhere on the screen. Other
+  compositors don't tell programs where the pointer is, so there it only plays with the pointer
+  while the pointer is on it.
+- **GNOME** has no layer-shell, so bongobar can't run there.
 
 ![The bar along the bottom of the screen: notifications and workspaces on the left, the clock in the middle, and on the right the bongo cat at its keyboard, the orange cat asleep, Wi-Fi and battery](assets/screenshots/bar.png)
 
@@ -15,7 +24,7 @@ it goes to sleep in the bar, as above.
 
 - **Workspaces** (left by default). Click one to go there; scroll to step. The active, busy and
   empty ones can each show a number, a dot, the NixOS logo, Pac-Man, a ghost, any text, or your
-  own .svg/.png. The styles `numbers`, `dots`, `nixos` and `pacman` are ready-made.
+  own .svg/.png. The styles `numbers`, `dots`, `dashes`, `nixos` and `pacman` are ready-made.
 - **Clock** (centre by default): any `date` format; hover for the date.
 - **Right by default:** the docked bongo cat with words per minute, Wi-Fi, battery and the bell.
 - **Layout:** the bar runs along the top, bottom, left or right edge (`bar.position`). Any item can
@@ -38,7 +47,8 @@ it goes to sleep in the bar, as above.
   petted when you rub the pointer over it; click it to wake it. Right-click it and it runs to the
   bar and sleeps there, after the critters; click it in the bar to let it out (saved across
   restarts). Clicks around it reach the window
-  under it. While it sleeps nothing polls; awake, it asks Hyprland where the pointer is. `[cat]`
+  under it. While it sleeps nothing polls; awake, it asks Hyprland where the pointer is
+  (elsewhere it goes by where the pointer last was on it). `[cat]`
   in the config; its frames are `assets/roamer/`, cut from a sprite sheet by
   `tools/prep_roamer.py`.
 

@@ -1,4 +1,5 @@
-//! bongobar: a Hyprland bar drawn on the CPU (no GL), so it idles in a few megabytes.
+//! bongobar: a Wayland bar drawn on the CPU (no GL), so it idles in a few megabytes. Made for
+//! Hyprland; on other compositors (labwc, sway, …) workspaces come over ext-workspace-v1.
 //! One calloop loop runs everything; each data source marks what changed and the loop redraws.
 
 #![allow(clippy::too_many_arguments)] // drawing calls take a position, a size and a colour
@@ -8,6 +9,7 @@ mod bar;
 mod clock;
 mod critters;
 mod draw;
+mod extws;
 mod float;
 mod hypr;
 mod ipc;
@@ -84,6 +86,10 @@ pub struct App {
     model: bar::Model,
     ws_dirty: bool,
     hypr_buf: Vec<u8>,
+    /// Running under Hyprland: workspaces and the pointer come from its sockets
+    hyprland: bool,
+    /// Elsewhere, workspaces over the standard protocol
+    ext_ws: Option<extws::ExtWs>,
 
     notifs: notifs::Shared,
     dbus: Option<zbus::blocking::Connection>,
@@ -157,6 +163,9 @@ struct CatSurf {
     origin: (f64, f64),
     /// Rubbing: last motion time, distance rubbed since, last pointer position
     rub: (f64, f64, Option<(f64, f64)>),
+    /// Away from Hyprland, the pointer as last seen over the cat (time, output-local position):
+    /// other compositors don't say where the pointer is
+    seen: Option<(f64, (f32, f32))>,
 }
 
 struct Floater {
@@ -642,15 +651,37 @@ impl App {
         }
     }
 
+    pub fn set_workspaces(&mut self, ws: hypr::Workspaces) {
+        if ws != self.model.ws {
+            self.model.ws = ws;
+            self.bar_dirty = true;
+        }
+    }
+
+    fn focus_workspace(&self, id: i32) {
+        if self.hyprland {
+            hypr::focus_workspace(&id.to_string());
+        } else if let Some(ws) = &self.ext_ws {
+            ws.focus(id);
+        }
+    }
+
+    /// The next (1) or previous (-1) workspace
+    fn step_workspace(&self, step: i32) {
+        if self.hyprland {
+            hypr::focus_workspace(if step > 0 { "\"e+1\"" } else { "\"e-1\"" });
+        } else if let Some(ws) = &self.ext_ws {
+            ws.step(step);
+        }
+    }
+
     /// Redraws whatever changed. Called after every batch of events.
     fn render(&mut self) {
         if self.ws_dirty {
             self.ws_dirty = false;
-            if let Some(ws) = hypr::workspaces()
-                && ws != self.model.ws {
-                    self.model.ws = ws;
-                    self.bar_dirty = true;
-                }
+            if let Some(ws) = self.hyprland.then(hypr::workspaces).flatten() {
+                self.set_workspaces(ws);
+            }
         }
         if self.notif_dirty {
             self.notif_dirty = false;
@@ -812,7 +843,8 @@ fn snapshot(path: &str, hover: Option<&str>) {
     let model = bar::Model {
         time: clock::format(theme.time_format()),
         date: clock::format(&theme.date_format),
-        ws: hypr::workspaces().unwrap_or_default(),
+        // the live ones under Hyprland, else a sample: on 2, windows on 1, 2 and 4
+        ws: hypr::workspaces().unwrap_or(hypr::Workspaces { occupied: vec![1, 2, 4], active: 2 }),
         battery: sys::battery(),
         ssid: if matches!(net, sys::Net::Wifi(_)) { sys::ssid() } else { None },
         net,
@@ -956,6 +988,11 @@ fn main() {
         fractional: globals.bind(&qh, 1..=1, NoEvents).ok(),
     };
 
+    // Hyprland's own sockets under Hyprland; elsewhere the standard workspace protocol
+    let in_hypr = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.contains("Hyprland"));
+    let ext_ws = if in_hypr { None } else { extws::ExtWs::bind(&globals, &qh) };
+    let hyprland = in_hypr || (ext_ws.is_none() && hypr::request("j/version").is_ok());
+
     let (theme, config_err) = match theme::Theme::load() {
         Ok(t) => (t, None),
         Err(e) => (theme::Theme::default(), Some(e)),
@@ -1004,6 +1041,8 @@ fn main() {
         model: bar::Model::default(),
         ws_dirty: true,
         hypr_buf: Vec::new(),
+        hyprland,
+        ext_ws,
         notifs: notifs::Shared::default(),
         dbus: None,
         notif_dirty: true,
@@ -1056,7 +1095,7 @@ fn main() {
         })
         .expect("sys timer");
 
-    match hypr::events() {
+    match if app.hyprland { hypr::events() } else { Err(std::io::Error::other("not Hyprland")) } {
         Ok(stream) => {
             handle
                 .insert_source(Generic::new(stream, Interest::READ, Mode::Level), |_, stream, app| {
@@ -1084,7 +1123,9 @@ fn main() {
                 })
                 .expect("hyprland events");
         }
-        Err(e) => eprintln!("bongobar: no Hyprland event socket ({e}); workspaces will not update"),
+        Err(e) if app.hyprland => eprintln!("bongobar: no Hyprland event socket ({e}); workspaces will not update"),
+        Err(_) if app.ext_ws.is_none() => eprintln!("bongobar: the compositor offers no ext-workspace-v1; workspaces will not show"),
+        Err(_) => {}
     }
 
     let (key_tx, key_rx) = channel::channel::<keys::Msg>();
@@ -1143,7 +1184,11 @@ fn main() {
 
     while !app.exit {
         app.render();
-        event_loop.dispatch(None, &mut app).expect("event loop");
+        // the compositor going away (the session ending) is the usual way out
+        if let Err(e) = event_loop.dispatch(None, &mut app) {
+            eprintln!("bongobar: the Wayland connection ended ({e})");
+            break;
+        }
     }
     let _ = std::fs::remove_file(ipc::path());
 }
@@ -1301,7 +1346,7 @@ impl App {
         }
         match ev.kind {
             PointerEventKind::Press { button: BTN_LEFT, .. } => match hover {
-                Some(bar::Hit::Workspace(id)) => hypr::focus_workspace(&id.to_string()),
+                Some(bar::Hit::Workspace(id)) => self.focus_workspace(id),
                 Some(bar::Hit::Cat) => {
                     self.critters.toggle_all();
                     self.critters.save();
@@ -1316,7 +1361,7 @@ impl App {
                 let on_ws = matches!(hover, Some(bar::Hit::Workspace(_) | bar::Hit::Workspaces));
                 let d = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute };
                 if on_ws && d != 0.0 {
-                    hypr::focus_workspace(if d > 0.0 { "\"e+1\"" } else { "\"e-1\"" });
+                    self.step_workspace(if d > 0.0 { 1 } else { -1 });
                 }
             }
             _ => {}
@@ -1560,7 +1605,7 @@ impl App {
             Some(&out),
         );
         panel.scale120 = self.bar.scale120;
-        self.cat = Some(CatSurf { roamer, panel, sprites: None, timer: None, last: now, at, shown: None, region: None, dirty: true, origin, rub: (0.0, 0.0, None) });
+        self.cat = Some(CatSurf { roamer, panel, sprites: None, timer: None, last: now, at, shown: None, region: None, dirty: true, origin, rub: (0.0, 0.0, None), seen: None });
         self.cat_update(now);
         self.cat_schedule(0.0);
     }
@@ -1586,6 +1631,11 @@ impl App {
     /// Where the pointer is, from the cat's output's corner; None when it's on another output
     fn cat_pointer(&self) -> Option<(f32, f32)> {
         let c = self.cat.as_ref()?;
+        if !self.hyprland {
+            // only what it saw itself, for a little while: it plays while the pointer stays near
+            let (t, p) = c.seen?;
+            return (self.secs() - t < SEEN_FOR).then_some(p);
+        }
         let reply = hypr::request("cursorpos").ok()?;
         let (x, y) = reply.trim().split_once(',')?;
         let (x, y) = (x.trim().parse::<f64>().ok()? - c.origin.0, y.trim().parse::<f64>().ok()? - c.origin.1);
@@ -1656,6 +1706,9 @@ impl App {
         let now = self.secs();
         let Some(c) = self.cat.as_mut() else { return };
         let mut kick = false;
+        if !matches!(ev.kind, PointerEventKind::Leave { .. }) {
+            c.seen = Some((now, (c.at.0 as f32 + ev.position.0 as f32, c.at.1 as f32 + ev.position.1 as f32)));
+        }
         match ev.kind {
             // while it runs it moves under the pointer by itself: that isn't rubbing
             PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } if c.roamer.act != roamer::Act::Run => {
@@ -1687,6 +1740,9 @@ impl App {
         }
     }
 }
+
+/// How long the pointer, last seen over the cat, counts as still there (away from Hyprland)
+const SEEN_FOR: f64 = 1.5;
 
 const DOCK_BREATH: std::time::Duration = std::time::Duration::from_millis(700);
 

@@ -544,6 +544,12 @@ fn ws_icon(c: &mut Ctx, icon: &Icon, id: i32, cx: f32, cy: f32, col: Rgba, paw: 
         }
         Icon::Dot => c.circle(cx, cy, sz * 0.22, col),
         Icon::Pellet => c.circle(cx, cy, sz * 0.12, col),
+        Icon::Dash | Icon::LongDash => {
+            // along the bar: across a horizontal one, down a vertical one
+            let (len, th) = (if *icon == Icon::LongDash { sz * 1.15 } else { sz * 0.6 }, sz * 0.24);
+            let (w, h) = if t.vertical() { (th, len) } else { (len, th) };
+            c.rounded(cx - w / 2.0, cy - h / 2.0, w, h, th / 2.0, col);
+        }
         Icon::Ring => c.arc(cx, cy, sz * 0.22, 0.0, std::f32::consts::TAU, 1.4, col),
         Icon::Pacman => pacman(c, cx, cy, sz * 0.5, col, paw),
         Icon::Ghost => ghost(c, cx, cy, sz * 0.5, col),

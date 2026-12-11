@@ -219,6 +219,7 @@ dependencies = [
  "smithay-client-toolkit",
  "tiny-skia",
  "toml",
+ "wayland-protocols",
  "zbus",
 ]
 

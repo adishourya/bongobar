@@ -158,6 +158,10 @@ pub enum Icon {
     Dot,
     Ring,
     Pellet,
+    /// A short bar along the bar's length, as thick as a pellet is wide
+    Dash,
+    /// A longer one
+    LongDash,
     Pacman,
     Ghost,
     /// The NixOS snowflake in its own colours
@@ -178,6 +182,8 @@ impl Icon {
             "dot" => Icon::Dot,
             "ring" => Icon::Ring,
             "pellet" | "snack" => Icon::Pellet,
+            "dash" => Icon::Dash,
+            "long-dash" => Icon::LongDash,
             "pacman" => Icon::Pacman,
             "ghost" | "monster" => Icon::Ghost,
             "nixos" => Icon::Nixos,
@@ -248,7 +254,7 @@ impl Default for ClockFile {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct WsFile {
-    /// A starting point for the icons and their colours: numbers, dots, nixos, pacman
+    /// A starting point for the icons and their colours: numbers, dots, dashes, nixos, pacman
     style: String,
     active_icon: Option<String>,
     occupied_icon: Option<String>,
@@ -455,13 +461,14 @@ fn style(name: &str) -> Result<Style, String> {
     Ok(match name {
         "numbers" => Style { icons: ["number"; 3], pill: true, colours: [None; 3] },
         "dots" => Style { icons: ["dot", "dot", "ring"], pill: false, colours: [None; 3] },
+        "dashes" => Style { icons: ["long-dash", "dash", "pellet"], pill: false, colours: [None; 3] },
         "nixos" => Style { icons: ["nixos", "number", "dot"], pill: false, colours: [None; 3] },
         "pacman" => Style {
             icons: ["pacman", "ghost", "pellet"],
             pill: false,
             colours: [Some(Rgba::hex(0xffd84d)), None, Some(Rgba::hex(0xffb8ae))],
         },
-        _ => return Err(format!("unknown workspace style \"{name}\" (numbers, dots, nixos, pacman)")),
+        _ => return Err(format!("unknown workspace style \"{name}\" (numbers, dots, dashes, nixos, pacman)")),
     })
 }
 
