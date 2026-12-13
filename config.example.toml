@@ -48,34 +48,63 @@ date_on_hover = true
 # colour = "#e5e5e5"        # default: colours.text
 
 [workspaces]
-# A starting point for what the slots show; the keys below change any part of it:
-#   "numbers"  numbers, the active one on an accent pill
-#   "dots"     a dot for the active and busy ones, a ring for empty ones
-#   "dashes"   a long accent dash for the active one, dashes for busy ones, dots for empty ones
-#   "nixos"    the NixOS logo for the active one, numbers for busy ones, dots for empty ones
-#   "pacman"   Pac-Man for the active one (he chomps as you type), ghosts for busy ones, pellets
-#              for empty ones
-style = "numbers"
 shown = 10              # always shown; higher ones appear while in use
-slot_width = 24
-active_width = 36
-size = 13               # numbers and text icons
-icon_size = 16          # shapes and pictures
+spacing = 14            # added to each slot's length: the room between neighbours
+animate = 160           # milliseconds a slot takes to change its look; 0: at once
+# hover = "#202020"     # the pill behind the hovered slot, "none" for none; default: colours.pill
+# label_font = "Symbols Nerd Font"   # for text labels the main font doesn't have
 
-# What each slot shows: "number", "dot", "ring", "pellet", "dash", "long-dash", "pacman", "ghost",
-# "nixos", "nixos-mono" (the logo in the slot's colour), "none", any text ("●", "★", a Nerd Font glyph),
-# or the path of an .svg or .png
-# active_icon   = "number"
-# occupied_icon = "number"  # has windows
-# empty_icon    = "number"
-# pill = true               # the pill behind the active one
-# icon_font = "Symbols Nerd Font"   # for text icons the main font doesn't have
+# Each state draws a rounded rectangle and a label over it, centred in its slot. A slot is as long
+# as its shape or its label, whichever is longer, plus the spacing. Along and across follow the
+# bar, so the same settings work on a bar at the side.
+#   length, thickness   along and across the bar
+#   radius              corners, clamped to half the smaller side (99: fully round)
+#   outline             0: filled; else a ring this thick
+#   colour              "none": no shape, only the label
+#   label               "", "number", any text ("●", "★", a Nerd Font glyph), "pacman" (chomps as
+#                       you type), "ghost", "nixos", "nixos-mono" (the logo in label_colour), or the
+#                       path of an .svg or .png
+#   label_size          text size, or the height of a picture
+#
+# Some looks, for all three tables:
+#   dots      active  length = 8, thickness = 8      occupied  length = 6, thickness = 6
+#             empty   length = 6, thickness = 6, outline = 1.2
+#   numbers   active  length = 28, thickness = 24, radius = 12, label = "number"
+#             occupied / empty  colour = "none", label = "number", label_colour = "#e5e5e5" / "#767676"
+#   pacman    active  colour = "none", label = "pacman", label_size = 16, label_colour = "#ffd84d"
+#             occupied  colour = "none", label = "ghost", label_size = 16   (ghosts take four colours)
+#             empty   length = 4, thickness = 4, colour = "#ffb8ae"
+#   nixos     active  colour = "none", label = "nixos", label_size = 18
 
-# active      = "#c7c7c7"   # the pill; default: colours.accent
-# active_text = "#404040"   # the active one's icon; default: colours.on_accent on a pill,
-#                           #   colours.accent without (pacman: yellow)
-# occupied    = "#e5e5e5"   # default: colours.text (ghosts: their four colours)
-# empty       = "#767676"   # default: colours.text_faint (pacman: pellet pink)
+[workspaces.active]
+length = 20
+thickness = 4
+radius = 99
+outline = 0
+label = ""
+label_size = 13
+# colour = "#88c0d0"        # default: colours.accent
+# label_colour = "#404040"  # default: colours.on_accent
+
+[workspaces.occupied]       # has windows
+length = 11
+thickness = 4
+radius = 99
+outline = 0
+label = ""
+label_size = 13
+# colour = "#e5e5e5"        # default: colours.text
+# label_colour = "#0e0e0e"  # default: colours.background
+
+[workspaces.empty]
+length = 4
+thickness = 4
+radius = 99
+outline = 0
+label = ""
+label_size = 13
+# colour = "#767676"        # default: colours.text_faint
+# label_colour = "#ababab"  # default: colours.text_dim
 
 [battery]
 low_at = 15             # percent, on battery, at or below which it turns `low`

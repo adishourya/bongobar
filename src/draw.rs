@@ -186,6 +186,21 @@ pub fn rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, col: Rgba) {
 }
 
 pub fn rounded(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, col: Rgba) {
+    if let Some(path) = rounded_path(x, y, w, h, r).finish() {
+        pm.fill_path(&path, &col.paint(), FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+/// The outline of a rounded rectangle, `width` thick, drawn inside (x, y, w, h)
+pub fn rounded_ring(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, col: Rgba) {
+    let i = (width / 2.0).min(w / 2.0).min(h / 2.0);
+    if let Some(path) = rounded_path(x + i, y + i, w - 2.0 * i, h - 2.0 * i, (r - i).max(0.0)).finish() {
+        let stroke = tiny_skia::Stroke { width, ..Default::default() };
+        pm.stroke_path(&path, &col.paint(), &stroke, Transform::identity(), None);
+    }
+}
+
+fn rounded_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> PathBuilder {
     let r = r.min(w / 2.0).min(h / 2.0);
     let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);
@@ -198,9 +213,7 @@ pub fn rounded(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, col: Rgb
     pb.line_to(x, y + r);
     pb.quad_to(x, y, x + r, y);
     pb.close();
-    if let Some(path) = pb.finish() {
-        pm.fill_path(&path, &col.paint(), FillRule::Winding, Transform::identity(), None);
-    }
+    pb
 }
 
 pub fn circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Rgba) {

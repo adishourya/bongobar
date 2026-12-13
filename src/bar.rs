@@ -31,6 +31,9 @@ pub struct Model {
     pub wpm: u32,
     /// The roaming cat asleep in the bar, and its frame; None while it's out
     pub cat: Option<usize>,
+    /// Each workspace slot as it is now (index: id - 1), while animating; a slot missing here is
+    /// drawn still, in its state's look
+    pub ws_slots: Vec<crate::wsanim::Slot>,
 }
 
 /// Clickable parts of the bar, in logical coordinates, filled in by the last draw.
@@ -80,6 +83,14 @@ impl Ctx<'_> {
     pub fn rounded(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
         if !self.dry {
             draw::rounded(self.pm, x * self.s, y * self.s, w * self.s, h * self.s, r * self.s, c);
+        }
+    }
+
+    /// The outline of a rounded rectangle, `width` thick, inside its bounds
+    pub fn rounded_ring(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: Rgba) {
+        if !self.dry {
+            let s = self.s;
+            draw::rounded_ring(self.pm, x * s, y * s, w * s, h * s, r * s, width * s, c);
         }
     }
 
@@ -493,85 +504,117 @@ fn bell(c: &mut Ctx, cx: f32, cy: f32, col: Rgba) {
     c.circle(cx, cy + 6.0, 1.8, col);
 }
 
-/// One slot per workspace: the active one, ones with windows, and empty ones each show their own
-/// icon (a number, a shape, text or a picture), the active one optionally on a pill.
+/// The workspace strip along a horizontal bar, from x0
 fn workspaces(c: &mut Ctx, m: &Model, hover: Option<Hit>, x0: f32, hits: &mut Hits) -> f32 {
+    strip(c, m, hover, x0, hits, false)
+}
+
+/// One slot per workspace, along the bar from `start`: each a rounded rectangle and a label, in
+/// the look of its state (active, occupied, empty), part way through a change while it animates.
+/// A slot takes its shape's length or its label's, whichever is longer, plus the spacing.
+fn strip(c: &mut Ctx, m: &Model, hover: Option<Hit>, start: f32, hits: &mut Hits, vertical: bool) -> f32 {
+    use crate::wsanim::{state, Look, Slot};
     let t = c.theme;
-    let h = t.height as f32;
-    let pill_h = h - 12.0;
-    let last = m.ws.occupied.iter().copied().chain([m.ws.active]).max().unwrap_or(1).max(t.ws_shown);
-    let mut x = x0;
+    let ws = &t.ws;
+    let cross = if vertical { t.width } else { t.height } as f32;
+    // (along, across) to (x, y)
+    let xy = |a: f32, b: f32| if vertical { (b, a) } else { (a, b) };
+    let last = m.ws.occupied.iter().copied().chain([m.ws.active]).max().unwrap_or(1).max(ws.shown);
+    let mut p = start;
     for id in 1..=last {
-        let active = id == m.ws.active;
-        let occupied = m.ws.occupied.contains(&id);
-        let w = if active { t.ws_active_w } else { t.ws_slot };
-        if active && t.ws_pill {
-            c.rounded(x + 1.0, 6.0, w - 2.0, pill_h, pill_h / 2.0, t.ws_active);
-        } else if hover == Some(Hit::Workspace(id)) {
-            c.rounded(x + 1.0, 6.0, w - 2.0, pill_h, pill_h / 2.0, t.pill);
+        let slot = m.ws_slots.get(id as usize - 1).cloned().unwrap_or_else(|| Slot::still(ws.target(state(&m.ws, id), id)));
+        let look = slot.now();
+        let label_w = |c: &mut Ctx, l: &Look| label_extent(c, &l.label, id, l.label_size, vertical);
+        let (lw0, lw1) = (label_w(c, &slot.from), label_w(c, &slot.to));
+        let lw = lw0 + (lw1 - lw0) * slot.t;
+        let ext = look.length.max(lw) + ws.spacing;
+        let mid = p + ext / 2.0;
+        let cc = cross / 2.0;
+        if hover == Some(Hit::Workspace(id))
+            && let Some(col) = ws.hover
+        {
+            let across = if vertical { (t.height as f32 - 12.0).min(cross - 8.0) } else { cross - 12.0 }.max(4.0);
+            let (x, y) = xy(p + 1.0, cc - across / 2.0);
+            let (w, h) = xy(ext - 2.0, across);
+            c.rounded(x, y, w, h, across / 2.0, col);
         }
-        let (icon, col) = if active {
-            (&t.ws_icons[0], t.ws_active_text)
-        } else if occupied {
-            let col = if t.ws_occupied_auto { ghost_colour(id) } else { t.ws_occupied };
-            (&t.ws_icons[1], col)
+        if look.colour.3 > 0 && look.length > 0.0 && look.thickness > 0.0 {
+            let (w, h) = xy(look.length, look.thickness);
+            let (x, y) = xy(mid - look.length / 2.0, cc - look.thickness / 2.0);
+            let r = look.radius.min(w.min(h) / 2.0);
+            if look.outline > 0.0 {
+                c.rounded_ring(x, y, w, h, r, look.outline, look.colour);
+            } else {
+                c.rounded(x, y, w, h, r, look.colour);
+            }
+        }
+        let (lx, ly) = xy(mid, cc);
+        if slot.from.label == slot.to.label {
+            ws_icon(c, &look.label, id, lx, ly, look.label_size, look.label_colour, m.paw);
         } else {
-            (&t.ws_icons[2], t.ws_empty)
-        };
-        ws_icon(c, icon, id, x + w / 2.0, h / 2.0, col, m.paw);
-        hits.items.push((Hit::Workspace(id), x, x + w));
-        x += w;
+            // a new label fades in over the old one fading out
+            let fade = |col: Rgba, a: f32| Rgba(col.0, col.1, col.2, (col.3 as f32 * a).round() as u8);
+            ws_icon(c, &slot.from.label, id, lx, ly, look.label_size, fade(look.label_colour, 1.0 - slot.t), m.paw);
+            ws_icon(c, &slot.to.label, id, lx, ly, look.label_size, fade(look.label_colour, slot.t), m.paw);
+        }
+        hits.items.push((Hit::Workspace(id), p, p + ext));
+        p += ext;
     }
-    hits.items.insert(0, (Hit::Workspaces, x0, x));
-    x - x0
+    hits.items.insert(0, (Hit::Workspaces, start, p));
+    p - start
 }
 
-/// The four ghosts' colours, one per workspace in turn
-fn ghost_colour(id: i32) -> Rgba {
-    [Rgba::hex(0xff4d4d), Rgba::hex(0xffb8de), Rgba::hex(0x4dd8ff), Rgba::hex(0xffb852)][(id.max(1) as usize - 1) % 4]
+/// How much room a label takes along the bar
+fn label_extent(c: &mut Ctx, label: &Icon, id: i32, size: f32, vertical: bool) -> f32 {
+    match label {
+        Icon::None => 0.0,
+        Icon::Number if vertical => size,
+        Icon::Number => c.text_w(&id.to_string(), size),
+        Icon::Text(_) if vertical => size,
+        Icon::Text(s) => {
+            let sc = c.s;
+            match c.art.icon_font.as_mut() {
+                Some(font) => font.width(s, size * sc) / sc,
+                None => c.text_w(s, size),
+            }
+        }
+        Icon::Pacman | Icon::Ghost | Icon::Nixos | Icon::NixosMono | Icon::Image(_) => size,
+    }
 }
 
-/// One workspace's icon, centred on (cx, cy)
-fn ws_icon(c: &mut Ctx, icon: &Icon, id: i32, cx: f32, cy: f32, col: Rgba, paw: crate::art::Paw) {
-    let t = c.theme;
-    let sz = t.ws_icon_size;
+/// One workspace's label, centred on (cx, cy), `size` high
+fn ws_icon(c: &mut Ctx, icon: &Icon, id: i32, cx: f32, cy: f32, size: f32, col: Rgba, paw: crate::art::Paw) {
+    if col.3 == 0 {
+        return;
+    }
+    let box_h = size * 1.6;
     match icon {
         Icon::None => {}
         Icon::Number => {
             let label = id.to_string();
-            let tw = c.text_w(&label, t.ws_size);
-            c.text(&label, cx - tw / 2.0, cy - 10.0, 20.0, t.ws_size, col);
+            let tw = c.text_w(&label, size);
+            c.text(&label, cx - tw / 2.0, cy - box_h / 2.0, box_h, size, col);
         }
-        Icon::Dot => c.circle(cx, cy, sz * 0.22, col),
-        Icon::Pellet => c.circle(cx, cy, sz * 0.12, col),
-        Icon::Dash | Icon::LongDash => {
-            // along the bar: across a horizontal one, down a vertical one
-            let (len, th) = (if *icon == Icon::LongDash { sz * 1.15 } else { sz * 0.6 }, sz * 0.24);
-            let (w, h) = if t.vertical() { (th, len) } else { (len, th) };
-            c.rounded(cx - w / 2.0, cy - h / 2.0, w, h, th / 2.0, col);
-        }
-        Icon::Ring => c.arc(cx, cy, sz * 0.22, 0.0, std::f32::consts::TAU, 1.4, col),
-        Icon::Pacman => pacman(c, cx, cy, sz * 0.5, col, paw),
-        Icon::Ghost => ghost(c, cx, cy, sz * 0.5, col),
+        Icon::Pacman => pacman(c, cx, cy, size * 0.5, col, paw),
+        Icon::Ghost => ghost(c, cx, cy, size * 0.5, col),
         Icon::Text(s) => {
-            let px = t.ws_size;
             let sc = c.s;
             if c.dry {
                 return;
             }
             if let Some(font) = c.art.icon_font.as_mut() {
-                let w = font.width(s, px * sc) / sc;
-                font.draw_centred_v(c.pm, s, (cx - w / 2.0) * sc, (cy - 10.0) * sc, 20.0 * sc, px * sc, col);
+                let w = font.width(s, size * sc) / sc;
+                font.draw_centred_v(c.pm, s, (cx - w / 2.0) * sc, (cy - box_h / 2.0) * sc, box_h * sc, size * sc, col);
             } else {
-                let tw = c.text_w(s, px);
-                c.text(s, cx - tw / 2.0, cy - 10.0, 20.0, px, col);
+                let tw = c.text_w(s, size);
+                c.text(s, cx - tw / 2.0, cy - box_h / 2.0, box_h, size, col);
             }
         }
         Icon::Nixos | Icon::NixosMono | Icon::Image(_) => {
             if c.dry {
                 return;
             }
-            let px = (sz * c.s).round() as u32;
+            let px = (size * c.s).round() as u32;
             let tint = matches!(icon, Icon::NixosMono).then_some(col);
             let src = match icon {
                 Icon::Nixos => crate::art::IconSrc::Nixos,
@@ -778,35 +821,9 @@ fn critters_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y: f32) -> f32 {
     h
 }
 
-/// A column of workspace slots, the active one on a pill
+/// The workspace strip down a vertical bar, from y0
 fn workspaces_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y0: f32, hits: &mut Hits) -> f32 {
-    let t = c.theme;
-    let w = t.width as f32;
-    let across = (t.height as f32 - 12.0).min(w - 8.0);
-    let last = m.ws.occupied.iter().copied().chain([m.ws.active]).max().unwrap_or(1).max(t.ws_shown);
-    let mut y = y0;
-    for id in 1..=last {
-        let active = id == m.ws.active;
-        let occupied = m.ws.occupied.contains(&id);
-        // a slot's height: as wide as a horizontal slot, and at least the icon
-        let h = if active { t.ws_active_w } else { t.ws_slot }.max(t.ws_icon_size + 4.0);
-        let pill = (active && t.ws_pill).then_some(t.ws_active).or((hover == Some(Hit::Workspace(id))).then_some(t.pill));
-        if let Some(col) = pill {
-            c.rounded((w - across) / 2.0, y + 1.0, across, h - 2.0, across / 2.0, col);
-        }
-        let (icon, col) = if active {
-            (&t.ws_icons[0], t.ws_active_text)
-        } else if occupied {
-            (&t.ws_icons[1], if t.ws_occupied_auto { ghost_colour(id) } else { t.ws_occupied })
-        } else {
-            (&t.ws_icons[2], t.ws_empty)
-        };
-        ws_icon(c, icon, id, w / 2.0, y + h / 2.0, col, m.paw);
-        hits.items.push((Hit::Workspace(id), y, y + h));
-        y += h;
-    }
-    hits.items.insert(0, (Hit::Workspaces, y0, y));
-    y - y0
+    strip(c, m, hover, y0, hits, true)
 }
 
 #[cfg(test)]
@@ -827,7 +844,7 @@ mod tests {
         let (w0, w1) = hits.span(Hit::Workspaces).unwrap();
         assert_eq!(w0, theme.padding);
         assert_eq!(hits.span(Hit::Workspace(1)).unwrap().0, w0);
-        assert!(w1 > w0 + 9.0 * theme.ws_slot);
+        assert!(w1 > w0 + 9.0 * theme.ws.spacing);
         let (c0, c1) = hits.span(Hit::Clock).unwrap();
         assert!((c0 + c1 - 900.0).abs() < 2.0, "clock centred: {c0}..{c1}");
         assert_eq!(hits.span(Hit::Notifs).unwrap().1, 900.0 - theme.padding);

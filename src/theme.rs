@@ -19,7 +19,11 @@ impl<'de> Deserialize<'de> for Colour {
     }
 }
 
+/// "#rrggbb", "#rrggbbaa", or "none" (fully transparent)
 pub fn parse_colour(s: &str) -> Option<Rgba> {
+    if s.trim().eq_ignore_ascii_case("none") {
+        return Some(Rgba(0, 0, 0, 0));
+    }
     let h = s.trim().strip_prefix('#')?;
     if !h.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -164,17 +168,10 @@ impl Module {
     }
 }
 
-/// What one workspace slot shows
+/// A workspace slot's label, drawn over its shape
 #[derive(Clone, Debug, PartialEq)]
 pub enum Icon {
     Number,
-    Dot,
-    Ring,
-    Pellet,
-    /// A short bar along the bar's length, as thick as a pellet is wide
-    Dash,
-    /// A longer one
-    LongDash,
     Pacman,
     Ghost,
     /// The NixOS snowflake in its own colours
@@ -182,7 +179,7 @@ pub enum Icon {
     /// The snowflake in the slot's colour
     NixosMono,
     None,
-    /// Any text: a symbol, an emoji the font has, a Nerd Font glyph (with icon_font)
+    /// Any text: a symbol, an emoji the font has, a Nerd Font glyph (with label_font)
     Text(String),
     /// An .svg or .png
     Image(String),
@@ -192,11 +189,11 @@ impl Icon {
     fn parse(s: &str) -> Result<Self, String> {
         Ok(match s {
             "number" => Icon::Number,
-            "dot" => Icon::Dot,
-            "ring" => Icon::Ring,
-            "pellet" | "snack" => Icon::Pellet,
-            "dash" => Icon::Dash,
-            "long-dash" => Icon::LongDash,
+            "dot" | "ring" | "pellet" | "dash" | "long-dash" => {
+                return Err(format!(
+                    "workspace label \"{s}\" is a shape now: set length, thickness, radius and outline instead"
+                ))
+            }
             "pacman" => Icon::Pacman,
             "ghost" | "monster" => Icon::Ghost,
             "nixos" => Icon::Nixos,
@@ -205,7 +202,7 @@ impl Icon {
             p if p.contains('/') || p.ends_with(".svg") || p.ends_with(".png") => {
                 let path = shellexpand_home(p);
                 if !std::path::Path::new(&path).is_file() {
-                    return Err(format!("workspace icon file {p} not found"));
+                    return Err(format!("workspace label file {p} not found"));
                 }
                 Icon::Image(path)
             }
@@ -267,46 +264,56 @@ impl Default for ClockFile {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct WsFile {
-    /// A starting point for the icons and their colours: numbers, dots, dashes, nixos, pacman
-    style: String,
-    active_icon: Option<String>,
-    occupied_icon: Option<String>,
-    empty_icon: Option<String>,
-    /// The accent pill behind the active workspace
-    pill: Option<bool>,
-    icon_size: f32,
-    icon_font: Option<String>,
     /// Always shown; higher ones appear while in use
     shown: i32,
-    slot_width: f32,
-    active_width: f32,
-    size: f32,
-    active: Option<Colour>,
-    active_text: Option<Colour>,
-    occupied: Option<Colour>,
-    empty: Option<Colour>,
+    /// Space between neighbouring slots
+    spacing: f32,
+    /// Milliseconds a slot takes to change its look; 0: at once
+    animate: u64,
+    /// The pill behind the hovered slot ("none": no pill); default: colours.pill
+    hover: Option<Colour>,
+    /// A font for text labels the main font lacks (a Nerd Font, say)
+    label_font: Option<String>,
+    active: StateFile,
+    occupied: StateFile,
+    empty: StateFile,
 }
 
 impl Default for WsFile {
     fn default() -> Self {
         WsFile {
-            style: "numbers".into(),
-            active_icon: None,
-            occupied_icon: None,
-            empty_icon: None,
-            pill: None,
-            icon_size: 16.0,
-            icon_font: None,
             shown: 10,
-            slot_width: 24.0,
-            active_width: 36.0,
-            size: 13.0,
-            active: None,
-            active_text: None,
-            occupied: None,
-            empty: None,
+            spacing: 14.0,
+            animate: 160,
+            hover: None,
+            label_font: None,
+            active: StateFile::default(),
+            occupied: StateFile::default(),
+            empty: StateFile::default(),
         }
     }
+}
+
+/// One state's look ([workspaces.active], .occupied, .empty); what's left out takes that state's
+/// default
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct StateFile {
+    /// Along the bar
+    length: Option<f32>,
+    /// Across it
+    thickness: Option<f32>,
+    /// Corner radius, clamped to half the smaller side
+    radius: Option<f32>,
+    /// 0: filled; else a ring this thick
+    outline: Option<f32>,
+    /// "none": no shape, only the label
+    colour: Option<Colour>,
+    /// "", "number", any text, "pacman", "ghost", "nixos", "nixos-mono", or an .svg/.png
+    label: Option<String>,
+    /// Text size, or the height of a picture or Pac-Man
+    label_size: Option<f32>,
+    label_colour: Option<Colour>,
 }
 
 #[derive(Deserialize)]
@@ -421,21 +428,9 @@ pub struct Theme {
     pub date_on_hover: bool,
     pub clock: Rgba,
 
-    /// Active, occupied, empty
-    pub ws_icons: [Icon; 3],
-    pub ws_pill: bool,
-    pub ws_icon_size: f32,
+    pub ws: WsTheme,
+    /// A font for text labels (workspaces.label_font)
     pub icon_font: Option<String>,
-    /// Occupied ghosts take the four ghost colours in turn
-    pub ws_occupied_auto: bool,
-    pub ws_shown: i32,
-    pub ws_slot: f32,
-    pub ws_active_w: f32,
-    pub ws_size: f32,
-    pub ws_active: Rgba,
-    pub ws_active_text: Rgba,
-    pub ws_occupied: Rgba,
-    pub ws_empty: Rgba,
 
     pub bat_normal: Rgba,
     pub bat_charging: Rgba,
@@ -465,27 +460,56 @@ impl Default for Theme {
     }
 }
 
-/// A workspace style: icons for active, occupied and empty, whether the active one sits on a
-/// pill, and colours it brings (None: from [colours])
-struct Style {
-    icons: [&'static str; 3],
-    pill: bool,
-    colours: [Option<Rgba>; 3],
+/// The workspace strip, resolved
+#[derive(Clone, Debug, PartialEq)]
+pub struct WsTheme {
+    /// Active, occupied, empty (wsanim::ACTIVE, OCCUPIED, EMPTY)
+    pub states: [crate::wsanim::Look; 3],
+    /// Ghost labels left without a colour take the four ghost colours in turn
+    pub ghosts: [bool; 3],
+    pub shown: i32,
+    pub spacing: f32,
+    /// Seconds
+    pub animate: f64,
+    pub hover: Option<Rgba>,
 }
 
-fn style(name: &str) -> Result<Style, String> {
-    Ok(match name {
-        "numbers" => Style { icons: ["number"; 3], pill: true, colours: [None; 3] },
-        "dots" => Style { icons: ["dot", "dot", "ring"], pill: false, colours: [None; 3] },
-        "dashes" => Style { icons: ["long-dash", "dash", "pellet"], pill: false, colours: [None; 3] },
-        "nixos" => Style { icons: ["nixos", "number", "dot"], pill: false, colours: [None; 3] },
-        "pacman" => Style {
-            icons: ["pacman", "ghost", "pellet"],
-            pill: false,
-            colours: [Some(Rgba::hex(0xffd84d)), None, Some(Rgba::hex(0xffb8ae))],
-        },
-        _ => return Err(format!("unknown workspace style \"{name}\" (numbers, dots, dashes, nixos, pacman)")),
-    })
+impl WsTheme {
+    /// What workspace `id` looks like in `state`
+    pub fn target(&self, state: usize, id: i32) -> crate::wsanim::Look {
+        let mut l = self.states[state].clone();
+        if self.ghosts[state] {
+            l.label_colour = ghost_colour(id);
+        }
+        l
+    }
+}
+
+/// The four ghosts' colours, one per workspace in turn
+pub fn ghost_colour(id: i32) -> Rgba {
+    [Rgba::hex(0xff4d4d), Rgba::hex(0xffb8de), Rgba::hex(0x4dd8ff), Rgba::hex(0xffb852)][(id.max(1) as usize - 1) % 4]
+}
+
+/// One state's look from its table, over that state's defaults
+fn state_look(
+    f: &StateFile,
+    (length, thickness, colour, label_colour): (f32, f32, Rgba, Rgba),
+) -> Result<(crate::wsanim::Look, bool), String> {
+    let label = Icon::parse(f.label.as_deref().unwrap_or(""))?;
+    let ghosts = label == Icon::Ghost && f.label_colour.is_none();
+    let (length, thickness) = (f.length.unwrap_or(length).clamp(0.0, 400.0), f.thickness.unwrap_or(thickness).clamp(0.0, 400.0));
+    let look = crate::wsanim::Look {
+        length,
+        thickness,
+        // no rounder than a half circle at the ends
+        radius: f.radius.unwrap_or(99.0).clamp(0.0, length.min(thickness) / 2.0),
+        outline: f.outline.unwrap_or(0.0).clamp(0.0, 50.0),
+        colour: f.colour.map_or(colour, |c| c.0),
+        label,
+        label_size: f.label_size.unwrap_or(13.0).clamp(4.0, 128.0),
+        label_colour: f.label_colour.map_or(label_colour, |c| c.0),
+    };
+    Ok((look, ghosts))
 }
 
 impl Theme {
@@ -494,16 +518,20 @@ impl Theme {
         let or = |o: Option<Colour>, d: Colour| o.unwrap_or(d).0;
         let modules = |v: &[String]| v.iter().map(|s| Module::parse(s)).collect::<Result<Vec<_>, _>>();
         let ws = &f.workspaces;
-        let st = style(&ws.style)?;
-        let icon = |o: &Option<String>, d: &str| Icon::parse(o.as_deref().unwrap_or(d));
-        let ws_icons = [icon(&ws.active_icon, st.icons[0])?, icon(&ws.occupied_icon, st.icons[1])?, icon(&ws.empty_icon, st.icons[2])?];
-        let ws_pill = ws.pill.unwrap_or(st.pill);
-        // a colour set in the file wins, then the style's, then [colours]
-        let pick = |o: Option<Colour>, st: Option<Rgba>, d: Colour| o.map(|c| c.0).or(st).unwrap_or(d.0);
-        let ws_active_text = pick(ws.active_text, st.colours[0], if ws_pill { k.on_accent } else { k.accent });
-        let ws_occupied_auto = ws.occupied.is_none() && st.colours[1].is_none() && ws_icons[1] == Icon::Ghost;
-        let ws_occupied = pick(ws.occupied, st.colours[1], k.text);
-        let ws_empty = pick(ws.empty, st.colours[2], k.text_faint);
+        // the defaults: a long accent dash, short dashes for busy ones, dots for empty ones
+        let (a, o, e) = (
+            state_look(&ws.active, (20.0, 4.0, k.accent.0, k.on_accent.0))?,
+            state_look(&ws.occupied, (11.0, 4.0, k.text.0, k.background.0))?,
+            state_look(&ws.empty, (4.0, 4.0, k.text_faint.0, k.text_dim.0))?,
+        );
+        let ws_theme = WsTheme {
+            states: [a.0, o.0, e.0],
+            ghosts: [a.1, o.1, e.1],
+            shown: ws.shown.clamp(0, 50),
+            spacing: ws.spacing.clamp(0.0, 100.0),
+            animate: ws.animate.min(2000) as f64 / 1000.0,
+            hover: Some(ws.hover.map_or(k.pill.0, |c| c.0)).filter(|c| c.3 > 0),
+        };
         let position = |s: &str, a: &str, b: &str, what: &str| -> Result<bool, String> {
             match s.to_ascii_lowercase() {
                 x if x == a => Ok(false),
@@ -543,19 +571,8 @@ impl Theme {
             date_on_hover: f.clock.date_on_hover,
             clock: or(f.clock.colour, k.text),
 
-            ws_icons,
-            ws_pill,
-            ws_icon_size: ws.icon_size.clamp(4.0, 128.0),
-            icon_font: ws.icon_font.clone(),
-            ws_occupied_auto,
-            ws_shown: f.workspaces.shown.clamp(0, 50),
-            ws_slot: f.workspaces.slot_width.max(8.0),
-            ws_active_w: f.workspaces.active_width.max(8.0),
-            ws_size: f.workspaces.size.clamp(6.0, 64.0),
-            ws_active: or(f.workspaces.active, k.accent),
-            ws_active_text,
-            ws_occupied,
-            ws_empty,
+            ws: ws_theme,
+            icon_font: ws.label_font.clone(),
 
             bat_normal: or(f.battery.normal, k.text),
             bat_charging: or(f.battery.charging, k.text),
@@ -681,30 +698,44 @@ mod tests {
     #[test]
     fn derived_colours_follow_their_source() {
         let t = Theme::parse("[colours]\naccent = \"#ff0000\"\n[battery]\ncharging = \"#00ff0080\"").unwrap();
-        assert_eq!(t.ws_active, Rgba(255, 0, 0, 255));
+        assert_eq!(t.ws.states[crate::wsanim::ACTIVE].colour, Rgba(255, 0, 0, 255));
         assert_eq!(t.bat_charging, Rgba(0, 255, 0, 128));
         assert_eq!(t.bat_plugged, t.fg);
     }
 
     #[test]
-    fn styles_and_layout() {
-        let t = Theme::parse("[workspaces]\nstyle = \"pacman\"\nempty_icon = \"·\"\n[layout]\nleft = [\"clock\"]\nright = [\"workspaces\", \"bell\"]").unwrap();
-        assert_eq!(t.ws_icons, [Icon::Pacman, Icon::Ghost, Icon::Text("·".into())]);
-        assert!(t.ws_occupied_auto && !t.ws_pill);
-        assert_eq!(t.ws_active_text, Rgba::hex(0xffd84d));
+    fn workspace_states_and_layout() {
+        use crate::wsanim::{ACTIVE, EMPTY, OCCUPIED};
+        let t = Theme::parse(
+            "[workspaces]\nspacing = 6\nanimate = 0\nhover = \"none\"\n\
+             [workspaces.active]\nlength = 28\nthickness = 24\nradius = 12\nlabel = \"number\"\n\
+             [workspaces.occupied]\ncolour = \"none\"\nlabel = \"ghost\"\n\
+             [workspaces.empty]\noutline = 1.5\nlabel = \"·\"\n\
+             [layout]\nleft = [\"clock\"]\nright = [\"workspaces\", \"bell\"]",
+        )
+        .unwrap();
+        let ws = &t.ws;
+        assert_eq!((ws.spacing, ws.animate, ws.hover), (6.0, 0.0, None));
+        let a = &ws.states[ACTIVE];
+        assert_eq!((a.length, a.thickness, a.radius, a.label.clone()), (28.0, 24.0, 12.0, Icon::Number));
+        assert_eq!(ws.states[EMPTY].radius, 2.0, "99 on a 4-thick dot is 2");
+        assert_eq!(a.colour, t.accent, "unset: the default colour");
+        assert_eq!(ws.states[OCCUPIED].colour.3, 0, "none: no shape");
+        assert!(ws.ghosts[OCCUPIED] && !ws.ghosts[ACTIVE]);
+        assert_eq!(ws.target(OCCUPIED, 3).label_colour, ghost_colour(3));
+        let e = &ws.states[EMPTY];
+        assert_eq!((e.length, e.outline, e.label.clone()), (4.0, 1.5, Icon::Text("·".into())));
         assert_eq!(t.left, vec![Module::Clock]);
         assert_eq!(t.right, vec![Module::Workspaces, Module::Notifications]);
-        let n = Theme::parse("[workspaces]\nstyle = \"nixos\"\noccupied = \"#ff0000\"").unwrap();
-        assert_eq!(n.ws_icons[0], Icon::Nixos);
-        assert_eq!(n.ws_occupied, Rgba(255, 0, 0, 255));
-        assert_eq!(n.ws_active_text, n.accent); // no pill: the icon takes the accent
     }
 
     #[test]
     fn mistakes_are_reported() {
         assert!(Theme::parse("[layout]\nleft = [\"clok\"]").unwrap_err().contains("clok"));
-        assert!(Theme::parse("[workspaces]\nstyle = \"pacmn\"").unwrap_err().contains("pacmn"));
-        assert!(Theme::parse("[workspaces]\nactive_icon = \"~/nope.svg\"").unwrap_err().contains("not found"));
+        assert!(Theme::parse("[workspaces]\nstyle = \"dots\"").unwrap_err().contains("style"), "old keys are gone");
+        assert!(Theme::parse("[workspaces.active]\nlabel = \"~/nope.svg\"").unwrap_err().contains("not found"));
+        assert!(Theme::parse("[workspaces.empty]\nlabel = \"dot\"").unwrap_err().contains("shape now"));
+        assert!(Theme::parse("[workspaces.active]\nlenght = 3").unwrap_err().contains("lenght"));
         assert!(Theme::parse("[bar]\nposition = \"side\"").unwrap_err().contains("bar.position"));
         let v = Theme::parse("[bar]\nposition = \"Left\"").unwrap();
         assert!(v.vertical() && !v.bottom());

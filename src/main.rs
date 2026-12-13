@@ -22,6 +22,7 @@ mod popup;
 mod roamer;
 mod sys;
 mod theme;
+mod wsanim;
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -57,6 +58,8 @@ const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 const KEY_ESC: u32 = 1;
+/// How often the bar redraws while a workspace slot animates
+const WS_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 const SYS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub struct App {
@@ -127,6 +130,10 @@ pub struct App {
     /// Its breathing in the bar
     dock_timer: Option<RegistrationToken>,
     dock_tick: usize,
+    /// The workspace slots on their way between looks
+    ws_anim: wsanim::Anim,
+    /// Redraws the bar while a slot moves
+    ws_timer: Option<RegistrationToken>,
 
     exit: bool,
 }
@@ -616,6 +623,9 @@ impl App {
         self.cat_check = true;
         self.frame_check = true;
         self.frames.iter_mut().for_each(|f| f.dirty = true);
+        // new looks: the slots take them at once
+        self.ws_anim = wsanim::Anim::new(self.theme.ws.animate);
+        self.retarget_ws();
     }
 
     /// (Re)starts the clock timer: every minute, or every second when the format shows seconds.
@@ -683,7 +693,38 @@ impl App {
     pub fn set_workspaces(&mut self, ws: hypr::Workspaces) {
         if ws != self.model.ws {
             self.model.ws = ws;
+            self.retarget_ws();
             self.bar_dirty = true;
+        }
+    }
+
+    /// The slots shown, 1 up to the highest in use or always shown
+    fn ws_last(&self) -> i32 {
+        let ws = &self.model.ws;
+        ws.occupied.iter().copied().chain([ws.active]).max().unwrap_or(1).max(self.theme.ws.shown)
+    }
+
+    /// Sends each slot towards its state's look; while any moves, a timer redraws the bar
+    fn retarget_ws(&mut self) {
+        let now = self.secs();
+        for id in 1..=self.ws_last() {
+            let target = self.theme.ws.target(wsanim::state(&self.model.ws, id), id);
+            self.ws_anim.set(id, target, now);
+        }
+        if self.ws_timer.is_none() && self.ws_anim.busy(now) {
+            self.ws_timer = self
+                .handle
+                .insert_source(Timer::from_duration(WS_FRAME), |_, _, app| {
+                    app.bar_dirty = true;
+                    if app.ws_anim.busy(app.secs()) {
+                        TimeoutAction::ToDuration(WS_FRAME)
+                    } else {
+                        // this last pass draws them settled
+                        app.ws_timer = None;
+                        TimeoutAction::Drop
+                    }
+                })
+                .ok();
         }
     }
 
@@ -767,6 +808,11 @@ impl App {
         }
         if self.bar_dirty && self.bar.configured {
             self.bar_dirty = false;
+            let now = self.secs();
+            self.model.ws_slots = (1..=self.ws_last()).filter_map(|id| self.ws_anim.slot(id, now)).collect();
+            if self.model.ws_slots.len() != self.ws_last() as usize {
+                self.model.ws_slots.clear(); // drawn still from the theme
+            }
             let s = self.bar.scale();
             let len = if self.theme.vertical() { self.bar.h } else { self.bar.w } as f32;
             let pm = self.bar.canvas();
@@ -889,6 +935,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
         stroke: 3,
         wpm: 64,
         cat: Some(1),
+        ws_slots: Vec::new(),
     };
     let mut art = art::Art::new(icon_font(&theme));
     let s = 1.25_f32;
@@ -915,6 +962,33 @@ fn snapshot(path: &str, hover: Option<&str>) {
         let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
         bar::draw_tooltip(&mut ctx, tw, 28.0, &d);
         pm.save_png(path.replace(".png", "-tooltip.png")).expect("png");
+    }
+
+    // One switch, workspace 2 to 4, at five moments of its animation: one bar per row (one per
+    // column on a side bar), from the bar's start to past the workspaces
+    {
+        let (a, b) = (model.ws.clone(), hypr::Workspaces { occupied: model.ws.occupied.clone(), active: 4 });
+        let last = a.occupied.iter().copied().chain([a.active, 4]).max().unwrap_or(1).max(theme.ws.shown);
+        let mut anim = wsanim::Anim::new(1.0);
+        for (ws, at) in [(&a, 0.0), (&b, 10.0)] {
+            for id in 1..=last {
+                anim.set(id, theme.ws.target(wsanim::state(ws, id), id), at);
+            }
+        }
+        let cut = 520.0_f32.min(len);
+        let (cw, ch) = if theme.vertical() { (w, cut) } else { (cut, h) };
+        let steps = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let (sw, sh) = if theme.vertical() { (cw * 5.0, ch) } else { (cw, ch * 5.0) };
+        let mut strip = tiny_skia::Pixmap::new((sw * s).ceil() as u32, (sh * s).ceil() as u32).expect("pixmap");
+        for (i, k) in steps.into_iter().enumerate() {
+            let m = bar::Model { ws: b.clone(), ws_slots: (1..=last).filter_map(|id| anim.slot(id, 10.0 + k)).collect(), ..bar::Model::default() };
+            let mut one = tiny_skia::Pixmap::new((w * s) as u32, (h * s).ceil() as u32).expect("pixmap");
+            let mut ctx = bar::Ctx { pm: &mut one, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
+            bar::draw(&mut ctx, len, &m, None);
+            let (dx, dy) = if theme.vertical() { (i as f32 * cw * s, 0.0) } else { (0.0, i as f32 * ch * s) };
+            strip.draw_pixmap(dx as i32, dy as i32, one.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+        }
+        strip.save_png(path.replace(".png", "-ws-anim.png")).expect("png");
     }
 
     // The popups, with made-up notifications, next to it
@@ -1033,6 +1107,7 @@ fn main() {
     };
     let font = theme::font_path(&theme.font).expect("no font found");
     let text = draw::Text::load(&font).expect("font");
+    let theme_animate = theme.ws.animate;
 
     let bar = Panel::new(
         &g,
@@ -1098,6 +1173,8 @@ fn main() {
         cat_out_at: None,
         dock_timer: None,
         dock_tick: 0,
+        ws_anim: wsanim::Anim::new(theme_animate),
+        ws_timer: None,
         exit: false,
     };
     if let Ok(mut st) = app.notifs.lock() {

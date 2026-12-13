@@ -23,8 +23,11 @@ it goes to sleep in the bar, as above.
 ![The orange cat's four activities: asleep, running, being petted, and batting at the pointer](assets/screenshots/cat.png)
 
 - **Workspaces** (left by default). Click one to go there; scroll to step. The active, busy and
-  empty ones can each show a number, a dot, the NixOS logo, Pac-Man, a ghost, any text, or your
-  own .svg/.png. The styles `numbers`, `dots`, `dashes`, `nixos` and `pacman` are ready-made.
+  empty ones each have their own shape: a rounded rectangle with its length, thickness, corner
+  radius, fill or outline and colour, and a label over it (the number, any text, Pac-Man, a ghost,
+  the NixOS logo, or your own .svg/.png). Switching animates: the slots slide, grow and change
+  colour. `[workspaces]` in the example config has looks to copy: dashes (the default), dots,
+  numbers on a pill, Pac-Man, NixOS.
 - **Clock** (centre by default): any `date` format; hover for the date.
 - **Right by default:** the docked bongo cat with words per minute, Wi-Fi, battery and the bell.
 - **Layout:** the bar runs along the top, bottom, left or right edge (`bar.position`). Any item can
