@@ -201,19 +201,33 @@ pub fn rounded_ring(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, wid
 }
 
 fn rounded_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> PathBuilder {
-    let r = r.min(w / 2.0).min(h / 2.0);
+    corners_path(x, y, w, h, r, [true; 4])
+}
+
+/// A rectangle with only some corners rounded: [top-left, top-right, bottom-right, bottom-left]
+fn corners_path(x: f32, y: f32, w: f32, h: f32, r: f32, round: [bool; 4]) -> PathBuilder {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    let [tl, tr, br, bl] = round.map(|on| if on { r } else { 0.0 });
     let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
+    pb.move_to(x + tl, y);
+    pb.line_to(x + w - tr, y);
+    pb.quad_to(x + w, y, x + w, y + tr);
+    pb.line_to(x + w, y + h - br);
+    pb.quad_to(x + w, y + h, x + w - br, y + h);
+    pb.line_to(x + bl, y + h);
+    pb.quad_to(x, y + h, x, y + h - bl);
+    pb.line_to(x, y + tl);
+    pb.quad_to(x, y, x + tl, y);
     pb.close();
     pb
+}
+
+/// A filled rectangle with only the corners in `round` rounded: [top-left, top-right,
+/// bottom-right, bottom-left]
+pub fn rounded_corners(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, round: [bool; 4], col: Rgba) {
+    if let Some(path) = corners_path(x, y, w, h, r, round).finish() {
+        pm.fill_path(&path, &col.paint(), FillRule::Winding, Transform::identity(), None);
+    }
 }
 
 pub fn circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Rgba) {
@@ -242,5 +256,23 @@ pub fn to_shm(pm: &Pixmap, out: &mut [u8]) {
         dst[1] = src[1];
         dst[2] = src[0];
         dst[3] = src[3];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Square corners are filled to the corner; round ones leave it clear
+    #[test]
+    fn only_the_round_corners_are_cut() {
+        let mut pm = Pixmap::new(40, 40).unwrap();
+        rounded_corners(&mut pm, 0.0, 0.0, 40.0, 40.0, 16.0, [true, false, false, true], Rgba(255, 255, 255, 255));
+        let alpha = |x: u32, y: u32| pm.pixel(x, y).unwrap().alpha();
+        assert_eq!(alpha(0, 0), 0, "top-left round");
+        assert_eq!(alpha(0, 39), 0, "bottom-left round");
+        assert_eq!(alpha(39, 0), 255, "top-right square");
+        assert_eq!(alpha(39, 39), 255, "bottom-right square");
+        assert_eq!(alpha(20, 20), 255);
     }
 }

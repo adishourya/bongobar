@@ -116,6 +116,8 @@ show_percent = true
 
 [critters]
 bar_size = 38           # width of a critter docked in the bar
+side_size = 64          # on a bar at the side: their width, and the sleeping cat's; wider than
+                        #   the bar, they hang over its edge onto the screen
 show_wpm = true
 keyboard = true         # a keyboard to bang on; the key under the paw lights up
 # keyboard_colour = "#3a3a3c"

@@ -32,12 +32,16 @@ it goes to sleep in the bar, as above.
 - **Right by default:** the docked bongo cat with words per minute, Wi-Fi, battery and the bell.
 - **Layout:** the bar runs along the top, bottom, left or right edge (`bar.position`). Any item can
   go left, centre or right (top, middle, bottom on a side bar), in any order, or be left out. On a
-  side bar items stack, the clock splits over two lines and hover details show in a tooltip.
+  side bar items stack, the clock splits over two lines and hover details show in a tooltip. The
+  critters and the sleeping cat keep their size there (`critters.side_size`), perched on the bar
+  and hanging over its edge.
 - **Frame** (`bar.frame`, off by default): a band in the bar's colour along the other three
   screen edges, rounded on the inside, so the bar and the frame ring the screen. Windows stay
   within it; clicks pass through it.
 - **Notifications:** an `org.freedesktop.Notifications` server.
-  - Toasts appear top-right.
+  - Toasts appear in the top corner on the notifications' side (`notifications.position`), and
+    the centre runs the height of that side. Both sit flush against the bar and the screen edge,
+    in the bar's colour, rounded only on their open corners.
   - `x-dunst-stack-tag`/`synchronous` notifications replace in place, and `int:value` draws a meter.
   - Clicking the bell (or `bongobar ipc panel`) opens the centre. Right-click it for do-not-disturb.
 - **Critters:** bongo, cat, bunny, bear, frog and penguin. They bang on a keyboard on every key

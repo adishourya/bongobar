@@ -6,8 +6,8 @@ use crate::bar::Ctx;
 use crate::draw::{self, Rgba, Text};
 use crate::notifs::Notif;
 
-/// Space around the cards on the toast surface (room for nothing else: the surface is clear)
-pub const EDGE: f32 = 0.0;
+/// Space around the cards on the toast column, in the bar's colour
+pub const TOAST_PAD: f32 = 10.0;
 const PAD: f32 = 14.0;
 const GAP: f32 = 8.0;
 const HEADER: f32 = 56.0;
@@ -70,7 +70,7 @@ pub fn card(text: &mut Text, s: f32, n: &Notif, w: f32, body_lines: usize) -> Ca
 
 /// Height the toast surface needs for these cards
 pub fn toasts_height(cards: &[Card]) -> f32 {
-    cards.iter().map(|c| c.h).sum::<f32>() + GAP * cards.len().saturating_sub(1) as f32 + 2.0 * EDGE
+    cards.iter().map(|c| c.h).sum::<f32>() + GAP * cards.len().saturating_sub(1) as f32 + 2.0 * TOAST_PAD
 }
 
 fn draw_card(c: &mut Ctx, card: &Card, x: f32, y: f32, w: f32, hover: Option<PopHit>, hits: &mut Hits) {
@@ -126,15 +126,36 @@ fn cross(c: &mut Ctx, cx: f32, cy: f32, r: f32, col: Rgba) {
 }
 
 /// The toast surface: the cards stacked from the top, on a clear background.
-pub fn draw_toasts(c: &mut Ctx, w: f32, cards: &[Card], hover: Option<PopHit>) -> Hits {
+pub fn draw_toasts(c: &mut Ctx, w: f32, h: f32, cards: &[Card], hover: Option<PopHit>) -> Hits {
+    let t = c.theme;
     draw::clear(c.pm, Rgba(0, 0, 0, 0));
+    // a column against the bar and the screen's edge, rounded only at its free corner
+    c.rounded_corners(0.0, 0.0, w, h, flush_radius(t), toast_corners(t), t.bg);
     let mut hits = Hits::default();
-    let mut y = EDGE;
+    let mut y = TOAST_PAD;
     for card in cards {
-        draw_card(c, card, EDGE, y, w - 2.0 * EDGE, hover, &mut hits);
+        draw_card(c, card, TOAST_PAD, y, w - 2.0 * TOAST_PAD, hover, &mut hits);
         y += card.h + GAP;
     }
     hits
+}
+
+/// The corners of flush surfaces: the frame's, so they match it
+fn flush_radius(t: &crate::theme::Theme) -> f32 {
+    if t.frame { t.frame_radius } else { 18.0 }
+}
+
+/// The panel touches the screen's edge on its side: its two corners away from it are round
+/// ([top-left, top-right, bottom-right, bottom-left])
+pub fn centre_corners(t: &crate::theme::Theme) -> [bool; 4] {
+    let away_right = t.notifs_left;
+    [!away_right, away_right, away_right, !away_right]
+}
+
+/// The toasts sit in a corner: only the corner across from it is round
+pub fn toast_corners(t: &crate::theme::Theme) -> [bool; 4] {
+    let (right, bottom) = (t.notifs_left, !t.bottom());
+    [!right && !bottom, right && !bottom, right && bottom, !right && bottom]
 }
 
 /// How far the centre's list can scroll
@@ -147,7 +168,8 @@ pub fn centre_max_scroll(cards: &[Card], h: f32) -> f32 {
 pub fn draw_centre(c: &mut Ctx, w: f32, h: f32, cards: &[Card], dnd: bool, scroll: f32, hover: Option<PopHit>) -> Hits {
     let t = c.theme;
     draw::clear(c.pm, Rgba(0, 0, 0, 0));
-    c.rounded(0.0, 0.0, w, h, 18.0, t.bg);
+    let (radius, corners) = (flush_radius(t), centre_corners(t));
+    c.rounded_corners(0.0, 0.0, w, h, radius, corners, t.bg);
     let mut hits = Hits::default();
 
     // The list first, so the header paints over cards scrolled up under it
@@ -170,8 +192,8 @@ pub fn draw_centre(c: &mut Ctx, w: f32, h: f32, cards: &[Card], dnd: bool, scrol
     }
 
     // Header
-    c.rounded(0.0, 0.0, w, HEADER, 18.0, t.bg);
-    draw::rect(c.pm, 0.0, (HEADER - 18.0) * c.s, w * c.s, 18.0 * c.s, t.bg);
+    let [tl, tr, ..] = corners;
+    c.rounded_corners(0.0, 0.0, w, HEADER, radius, [tl, tr, false, false], t.bg);
     c.text("Notifications", PAD + 2.0, 0.0, HEADER, 16.0, t.fg);
 
     let mut bx = w - PAD;
@@ -208,5 +230,22 @@ mod tests {
         assert_eq!(h.at(90.0, 10.0), Some(PopHit::Close(1)));
         assert_eq!(h.at(10.0, 10.0), Some(PopHit::Card(1)));
         assert_eq!(h.at(10.0, 60.0), None);
+    }
+
+    /// Toasts top-right (bar on top) round their bottom-left; the panel on the right rounds its
+    /// left side; on the left, the other way round
+    #[test]
+    fn flush_corners() {
+        let t = crate::theme::Theme::parse("").unwrap();
+        assert_eq!(toast_corners(&t), [false, false, false, true]);
+        assert_eq!(centre_corners(&t), [true, false, false, true]);
+        let t = crate::theme::Theme::parse("[bar]\nposition = \"bottom\"\n[notifications]\nposition = \"left\"").unwrap();
+        assert_eq!(toast_corners(&t), [false, true, false, false]);
+        assert_eq!(centre_corners(&t), [false, true, true, false]);
+    }
+
+    #[test]
+    fn the_toast_column_pads_its_cards() {
+        assert_eq!(toasts_height(&[]), 2.0 * TOAST_PAD);
     }
 }
