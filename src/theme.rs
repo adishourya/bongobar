@@ -77,11 +77,24 @@ struct BarFile {
     padding: f32,
     /// Size of the small text on the right (battery %, hover details)
     text_size: f32,
+    /// A band in the bar's colour along the other screen edges, rounded on the inside
+    frame: bool,
+    frame_width: u32,
+    frame_radius: f32,
 }
 
 impl Default for BarFile {
     fn default() -> Self {
-        BarFile { height: 34, width: 44, position: "top".into(), padding: 8.0, text_size: 13.0 }
+        BarFile {
+            height: 34,
+            width: 44,
+            position: "top".into(),
+            padding: 8.0,
+            text_size: 13.0,
+            frame: false,
+            frame_width: 8,
+            frame_radius: 20.0,
+        }
     }
 }
 
@@ -391,6 +404,9 @@ pub struct Theme {
     pub height: u32,
     pub width: u32,
     pub edge: Edge,
+    pub frame: bool,
+    pub frame_width: u32,
+    pub frame_radius: f32,
     pub padding: f32,
     pub text_size: f32,
     pub left: Vec<Module>,
@@ -496,6 +512,9 @@ impl Theme {
             }
         };
         Ok(Theme {
+            frame: f.bar.frame,
+            frame_width: f.bar.frame_width.clamp(1, 200),
+            frame_radius: f.bar.frame_radius.clamp(0.0, 200.0),
             bg: k.background.0,
             pill: k.pill.0,
             pill_hi: k.pill_hover.0,

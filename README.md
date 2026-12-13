@@ -30,6 +30,9 @@ it goes to sleep in the bar, as above.
 - **Layout:** the bar runs along the top, bottom, left or right edge (`bar.position`). Any item can
   go left, centre or right (top, middle, bottom on a side bar), in any order, or be left out. On a
   side bar items stack, the clock splits over two lines and hover details show in a tooltip.
+- **Frame** (`bar.frame`, off by default): a band in the bar's colour along the other three
+  screen edges, rounded on the inside, so the bar and the frame ring the screen. Windows stay
+  within it; clicks pass through it.
 - **Notifications:** an `org.freedesktop.Notifications` server.
   - Toasts appear top-right.
   - `x-dunst-stack-tag`/`synchronous` notifications replace in place, and `int:value` draws a meter.

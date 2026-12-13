@@ -13,6 +13,11 @@ height = 34             # thickness at the top or bottom
 width = 44              # thickness on the left or right
 padding = 8             # from the screen edges to the first and last item
 text_size = 13          # battery %, hover details
+# A frame along the other screen edges, in the bar's colour, rounded on the inside: with the bar
+# it rings the screen, and windows stay within it
+frame = false
+frame_width = 8
+frame_radius = 20
 
 [layout]
 # What sits where, in order, from: workspaces, clock, critters, wifi, battery, notifications.

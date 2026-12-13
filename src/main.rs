@@ -11,6 +11,7 @@ mod critters;
 mod draw;
 mod extws;
 mod float;
+mod frame;
 mod hypr;
 mod ipc;
 mod keyboard;
@@ -109,6 +110,14 @@ pub struct App {
     cat_hidden: bool,
     /// The cat's surface may need making, dropping or changing
     cat_check: bool,
+    /// The frame along the other screen edges (bar.frame), one surface per edge
+    frames: Vec<FrameSurf>,
+    /// What the frames were made for: the bar's edge, the band's width, the corners' radius
+    frame_made: Option<(theme::Edge, u32, u32)>,
+    /// The frames may need making, dropping or redrawing
+    frame_check: bool,
+    /// The output the bar is on, where the frame goes
+    bar_output: Option<wl_output::WlOutput>,
     /// Time zero for the cat's clock
     epoch: std::time::Instant,
     /// The cat is asleep in the bar (saved, so a restart leaves it there)
@@ -168,6 +177,14 @@ struct CatSurf {
     seen: Option<(f64, (f32, f32))>,
 }
 
+/// One edge of the frame
+struct FrameSurf {
+    panel: Panel,
+    edge: theme::Edge,
+    corners: bool,
+    dirty: bool,
+}
+
 struct Floater {
     id: String,
     kind: String,
@@ -195,6 +212,7 @@ enum Surf {
     Toasts,
     Centre,
     Floater(usize),
+    Frame(usize),
 }
 
 impl App {
@@ -209,6 +227,8 @@ impl App {
             Some(Surf::Toasts)
         } else if self.centre.as_ref().is_some_and(|p| p.panel.surface() == s) {
             Some(Surf::Centre)
+        } else if let Some(i) = self.frames.iter().position(|f| f.panel.surface() == s) {
+            Some(Surf::Frame(i))
         } else {
             self.floaters.iter().position(|f| f.panel.surface() == s).map(Surf::Floater)
         }
@@ -218,7 +238,7 @@ impl App {
         match which {
             Surf::Toasts => self.toasts.as_mut(),
             Surf::Centre => self.centre.as_mut(),
-            Surf::Bar | Surf::Tooltip | Surf::Cat | Surf::Floater(_) => None,
+            Surf::Bar | Surf::Tooltip | Surf::Cat | Surf::Floater(_) | Surf::Frame(_) => None,
         }
     }
 
@@ -594,6 +614,8 @@ impl App {
         self.notif_dirty = true;
         self.floaters.iter_mut().for_each(|f| f.dirty = true);
         self.cat_check = true;
+        self.frame_check = true;
+        self.frames.iter_mut().for_each(|f| f.dirty = true);
     }
 
     /// (Re)starts the clock timer: every minute, or every second when the format shows seconds.
@@ -642,6 +664,13 @@ impl App {
             }
             Some(Surf::Floater(i)) => {
                 let f = &mut self.floaters[i];
+                if f.panel.scale120 != scale120 {
+                    f.panel.scale120 = scale120;
+                    f.dirty = true;
+                }
+            }
+            Some(Surf::Frame(i)) => {
+                let f = &mut self.frames[i];
                 if f.panel.scale120 != scale120 {
                     f.panel.scale120 = scale120;
                     f.dirty = true;
@@ -696,6 +725,11 @@ impl App {
             self.reconcile_cat();
         }
         self.draw_cat();
+        if self.frame_check {
+            self.frame_check = false;
+            self.reconcile_frame();
+        }
+        self.draw_frames();
         let pose = art::Pose { paw: self.critters.paw, stroke: self.critters.stroke };
         let mut drew = false;
         for f in self.floaters.iter_mut().filter(|f| f.dirty && f.panel.configured) {
@@ -1055,6 +1089,10 @@ fn main() {
         cat: None,
         cat_hidden: false,
         cat_check: true,
+        frames: Vec::new(),
+        frame_made: None,
+        frame_check: true,
+        bar_output: None,
         epoch: std::time::Instant::now(),
         cat_docked: cat_docked_saved(),
         cat_out_at: None,
@@ -1197,7 +1235,14 @@ impl CompositorHandler for App {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, s: &wl_surface::WlSurface, o: &wl_output::WlOutput) {
+        // the frame goes where the bar is, once the bar is up
+        if self.bar.surface() == s && self.bar_output.as_ref() != Some(o) {
+            self.bar_output = Some(o.clone());
+            self.frame_made = None;
+            self.frame_check = true;
+        }
+    }
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
 
@@ -1231,6 +1276,10 @@ impl LayerShellHandler for App {
             self.centre = None;
         } else if self.toasts.as_ref().is_some_and(|p| &p.panel.layer == layer) {
             self.toasts = None;
+        } else if self.frames.iter().any(|f| &f.panel.layer == layer) {
+            // its output went: made again where the bar is next
+            self.frames.clear();
+            self.frame_made = None;
         } else {
             self.floaters.retain(|f| &f.panel.layer != layer);
         }
@@ -1276,6 +1325,12 @@ impl LayerShellHandler for App {
                 p.panel.configured = true;
                 p.dirty = true;
             }
+        }
+        if let Some(f) = self.frames.iter_mut().find(|f| &f.panel.layer == layer) {
+            (f.panel.w, f.panel.h) = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
+            f.panel.configured = true;
+            f.dirty = true;
+            return;
         }
         if let Some(f) = self.floaters.iter_mut().find(|f| &f.panel.layer == layer) {
             if cfg.new_size.0 > 0 {
@@ -1325,7 +1380,7 @@ impl PointerHandler for App {
                 Some(w @ (Surf::Toasts | Surf::Centre)) => self.popup_pointer(w, ev),
                 Some(Surf::Floater(i)) => self.floater_pointer(i, ev),
                 Some(Surf::Cat) => self.cat_pointer_event(ev),
-                Some(Surf::Tooltip) | None => {}
+                Some(Surf::Tooltip | Surf::Frame(_)) | None => {}
             }
         }
     }
@@ -1812,5 +1867,52 @@ impl App {
         self.cat_hidden = false;
         save_cat_docked(false);
         self.cat_check = true;
+    }
+}
+
+// ---- the frame ----------------------------------------------------------------------------------
+
+impl App {
+    /// Makes the frame's surfaces for the current settings, or drops them
+    fn reconcile_frame(&mut self) {
+        let t = &self.theme;
+        let want = (t.frame && self.bar_output.is_some()).then(|| (t.edge, t.frame_width, t.frame_radius.ceil() as u32));
+        if want == self.frame_made {
+            return;
+        }
+        // dropped first: the new ones must come after the bar, the sides before the far edge
+        self.frames.clear();
+        self.frame_made = want;
+        let Some((bar_edge, width, _)) = want else { return };
+        for (edge, corners) in frame::edges(bar_edge) {
+            let across = frame::across(width, self.theme.frame_radius, corners);
+            let panel = Panel::new_on(
+                &self.g,
+                &self.qh,
+                Spec {
+                    namespace: "bongobar-frame",
+                    layer: Layer::Top,
+                    anchor: frame::anchor(edge),
+                    size: frame::size(edge, across),
+                    exclusive: width as i32,
+                    margin: (0, 0, 0, 0),
+                    keyboard: KeyboardInteractivity::None,
+                },
+                self.bar_output.as_ref(),
+            );
+            // clicks go through to whatever is under it
+            panel.set_input(&self.g, (0, 0, 0, 0));
+            self.frames.push(FrameSurf { panel, edge, corners, dirty: true });
+        }
+    }
+
+    fn draw_frames(&mut self) {
+        let t = &self.theme;
+        for f in self.frames.iter_mut().filter(|f| f.dirty && f.panel.configured) {
+            f.dirty = false;
+            let (w, h) = (f.panel.w as f32, f.panel.h as f32);
+            frame::draw(f.panel.canvas(), f.edge, f.corners, (w, h), t.frame_width as f32, t.frame_radius, t.bg);
+            f.panel.present(&self.g.shm);
+        }
     }
 }
