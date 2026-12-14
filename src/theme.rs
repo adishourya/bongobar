@@ -152,6 +152,8 @@ pub enum Module {
     /// The roaming cat asleep in the bar: placed after the critters (or at the end) while it is
     /// docked, never named in [layout]
     DockedCat,
+    /// The laptop keyboard switch (laptopkb.rs)
+    LaptopKeyboard,
 }
 
 impl Module {
@@ -163,7 +165,8 @@ impl Module {
             "wifi" | "network" => Module::Wifi,
             "battery" => Module::Battery,
             "notifications" | "bell" => Module::Notifications,
-            _ => return Err(format!("unknown bar item \"{s}\" (workspaces, clock, critters, wifi, battery, notifications)")),
+            "laptop_keyboard" | "laptop-keyboard" => Module::LaptopKeyboard,
+            _ => return Err(format!("unknown bar item \"{s}\" (workspaces, clock, critters, wifi, battery, notifications, laptop_keyboard)")),
         })
     }
 }
@@ -518,6 +521,11 @@ fn state_look(
 }
 
 impl Theme {
+    /// Whether the layout puts this item in the bar
+    pub fn has(&self, md: Module) -> bool {
+        [&self.left, &self.centre, &self.right].iter().any(|v| v.contains(&md))
+    }
+
     fn resolve(f: File) -> Result<Self, String> {
         let k = &f.colours;
         let or = |o: Option<Colour>, d: Colour| o.unwrap_or(d).0;

@@ -16,6 +16,7 @@ mod hypr;
 mod ipc;
 mod keyboard;
 mod keys;
+mod laptopkb;
 mod notifs;
 mod panel;
 mod popup;
@@ -61,6 +62,8 @@ const KEY_ESC: u32 = 1;
 /// How often the bar redraws while a workspace slot animates
 const WS_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 const SYS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often the laptop keyboard switch looks for external keyboards
+const LAPTOP_KB_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub struct App {
     registry: RegistryState,
@@ -92,6 +95,8 @@ pub struct App {
     hypr_buf: Vec<u8>,
     /// Running under Hyprland: workspaces and the pointer come from its sockets
     hyprland: bool,
+    /// The laptop keyboard switch
+    laptop_kb: laptopkb::LaptopKb,
     /// Elsewhere, workspaces over the standard protocol
     ext_ws: Option<extws::ExtWs>,
 
@@ -495,6 +500,9 @@ impl App {
                 self.cat_schedule(0.0);
             }
             ["cat", "dock"] => self.dock_cat(),
+            ["laptop-keyboard"] | ["laptop-keyboard", "toggle"] => return self.set_laptop_kb(None).map_or_else(|e| format!("error: {e}"), |_| "ok".into()),
+            ["laptop-keyboard", "on"] => return self.set_laptop_kb(Some(false)).map_or_else(|e| format!("error: {e}"), |_| "ok".into()),
+            ["laptop-keyboard", "off"] => return self.set_laptop_kb(Some(true)).map_or_else(|e| format!("error: {e}"), |_| "ok".into()),
             ["critter", "add", kind] => {
                 if !art::KINDS.contains(kind) {
                     return format!("error: kinds are {}", art::KINDS.join(", "));
@@ -528,6 +536,30 @@ impl App {
             self.model.net = net;
             self.bar_dirty = true;
         }
+    }
+
+    /// The laptop keyboard switch: looks at the keyboards again and shows the result
+    fn tick_laptop_kb(&mut self) {
+        self.laptop_kb.refresh();
+        self.sync_laptop_kb();
+    }
+
+    fn sync_laptop_kb(&mut self) {
+        let shown = self.laptop_kb.shown();
+        if shown != self.model.laptop_kb {
+            self.model.laptop_kb = shown;
+            self.bar_dirty = true;
+        }
+    }
+
+    /// Turns the laptop keyboard off or on (None: the other way); notifies when it can't
+    fn set_laptop_kb(&mut self, off: Option<bool>) -> Result<(), String> {
+        let r = match off {
+            Some(off) => self.laptop_kb.set_off(off),
+            None => self.laptop_kb.toggle(),
+        };
+        self.sync_laptop_kb();
+        r
     }
 
     /// Copies what the bar shows of the critters into the model
@@ -970,6 +1002,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
         wpm: 64,
         cat: Some(1),
         ws_slots: Vec::new(),
+        laptop_kb: Some(false),
     };
     let mut art = art::Art::new(icon_font(&theme));
     let s = 1.25_f32;
@@ -982,6 +1015,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
         Some("notifs") => Some(bar::Hit::Notifs),
         Some("cat") => Some(bar::Hit::Cat),
         Some("pet") => Some(bar::Hit::Pet),
+        Some("laptopkb") => Some(bar::Hit::LaptopKb),
         Some(ws) => ws.parse().ok().map(bar::Hit::Workspace),
         None => None,
     };
@@ -1206,6 +1240,7 @@ fn main() {
         ws_dirty: true,
         hypr_buf: Vec::new(),
         hyprland,
+        laptop_kb: laptopkb::LaptopKb::default(),
         ext_ws,
         notifs: notifs::Shared::default(),
         dbus: None,
@@ -1265,6 +1300,20 @@ fn main() {
             TimeoutAction::ToDuration(SYS_EVERY)
         })
         .expect("sys timer");
+
+    // Keyboards come and go (Bluetooth ones especially) without an event of their own; only
+    // looked for when the bar shows the switch
+    if app.theme.has(theme::Module::LaptopKeyboard) {
+        app.tick_laptop_kb();
+    }
+    handle
+        .insert_source(Timer::from_duration(LAPTOP_KB_EVERY), |_, _, app| {
+            if app.theme.has(theme::Module::LaptopKeyboard) || app.model.laptop_kb == Some(true) {
+                app.tick_laptop_kb();
+            }
+            TimeoutAction::ToDuration(LAPTOP_KB_EVERY)
+        })
+        .expect("laptop keyboard timer");
 
     match if app.hyprland { hypr::events() } else { Err(std::io::Error::other("not Hyprland")) } {
         Ok(stream) => {
@@ -1556,6 +1605,11 @@ impl App {
                 }
                 Some(bar::Hit::Notifs) => self.open_centre(self.centre.is_none()),
                 Some(bar::Hit::Pet) => self.undock_cat(),
+                Some(bar::Hit::LaptopKb) => {
+                    if let Err(e) = self.set_laptop_kb(None) {
+                        eprintln!("bongobar: laptop keyboard: {e}");
+                    }
+                }
                 _ => {}
             },
             PointerEventKind::Press { button: BTN_RIGHT | BTN_MIDDLE, .. } if hover == Some(bar::Hit::Notifs) => self.toggle_dnd(),

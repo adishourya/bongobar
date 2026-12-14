@@ -30,6 +30,11 @@ it goes to sleep in the bar, as above.
   numbers on a pill, Pac-Man, NixOS.
 - **Clock** (centre by default): any `date` format; hover for the date.
 - **Right by default:** the docked bongo cat with words per minute, Wi-Fi, battery and the bell.
+- **Laptop keyboard switch** (`laptop_keyboard` in `[layout]`, off by default): shown while an
+  external keyboard is connected. Click it to turn the laptop's own keyboard off, for resting the
+  external one on top; it comes back on by itself when the last external keyboard goes, or if
+  bongobar exits. It grabs the laptop keyboard's `/dev/input` devices, so it works under any
+  compositor. `bongobar ipc laptop-keyboard [on|off|toggle]`.
 - **Layout:** the bar runs along the top, bottom, left or right edge (`bar.position`). Any item can
   go left, centre or right (top, middle, bottom on a side bar), in any order, or be left out. On a
   side bar items stack, the clock splits over two lines and hover details show in a tooltip. The

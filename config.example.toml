@@ -20,7 +20,8 @@ frame_width = 8
 frame_radius = 20
 
 [layout]
-# What sits where, in order, from: workspaces, clock, critters, wifi, battery, notifications.
+# What sits where, in order, from: workspaces, clock, critters, wifi, battery, notifications,
+# laptop_keyboard (a switch for the laptop's own keyboard, shown while an external one is connected).
 # Leave an item out to hide it. On a bar at the left or right, left is the top, centre the
 # middle and right the bottom; hover details show in a tooltip beside the bar.
 left   = ["workspaces"]

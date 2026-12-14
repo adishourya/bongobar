@@ -34,6 +34,9 @@ pub struct Model {
     /// Each workspace slot as it is now (index: id - 1), while animating; a slot missing here is
     /// drawn still, in its state's look
     pub ws_slots: Vec<crate::wsanim::Slot>,
+    /// The laptop keyboard switch: None while no external keyboard is connected (hidden), else
+    /// whether the laptop keyboard is off
+    pub laptop_kb: Option<bool>,
 }
 
 /// Clickable parts of the bar, in logical coordinates, filled in by the last draw.
@@ -55,6 +58,8 @@ pub enum Hit {
     Notifs,
     /// The roaming cat, asleep in the bar
     Pet,
+    /// The laptop keyboard switch
+    LaptopKb,
 }
 
 impl Hits {
@@ -235,6 +240,7 @@ pub fn draw(c: &mut Ctx, len: f32, m: &Model, hover: Option<Hit>) -> Hits {
             Some(Hit::Cat) => Module::Critters,
             Some(Hit::Notifs) => Module::Notifications,
             Some(Hit::Pet) => Module::DockedCat,
+            Some(Hit::LaptopKb) => Module::LaptopKeyboard,
             _ => return hits,
         };
         if let Some(&(_, side, x0, x1)) = placed.iter().find(|p| p.0 == module) {
@@ -270,6 +276,7 @@ fn item(c: &mut Ctx, md: Module, m: &Model, hover: Option<Hit>, x: f32, hits: &m
         Module::Battery => battery_item(c, m, hover, x, hits),
         Module::Notifications => notifications(c, m, hover, x, hits),
         Module::DockedCat => docked_cat(c, m, hover, x, hits),
+        Module::LaptopKeyboard => laptop_kb_item(c, m, hover, x, hits),
     }
 }
 
@@ -294,6 +301,9 @@ pub fn detail(t: &Theme, m: &Model, hover: Option<Hit>) -> Option<String> {
         }),
         Some(Hit::Cat) => Some(if m.docked.is_empty() { "Click to dock the critters".to_string() } else { "Click to set them floating".to_string() }),
         Some(Hit::Pet) => Some("Asleep · click to let it out".to_string()),
+        Some(Hit::LaptopKb) => m.laptop_kb.map(|off| {
+            if off { "Laptop keyboard off · click to turn it on" } else { "Laptop keyboard on · click to turn it off" }.to_string()
+        }),
         Some(Hit::Notifs) => Some(match (m.dnd, m.notif_count) {
             (true, _) => "Do not disturb".to_string(),
             (false, 0) => "No notifications".to_string(),
@@ -366,6 +376,46 @@ fn wifi_item(c: &mut Ctx, m: &Model, hover: Option<Hit>, x: f32, hits: &mut Hits
     }
     hits.items.push((Hit::Wifi, x, x + nw));
     nw
+}
+
+/// The laptop keyboard switch, shown while an external keyboard is connected: lit while the
+/// laptop keyboard is off
+fn laptop_kb_item(c: &mut Ctx, m: &Model, hover: Option<Hit>, x: f32, hits: &mut Hits) -> f32 {
+    let Some(off) = m.laptop_kb else { return 0.0 };
+    let t = c.theme;
+    let bw = 32.0;
+    hover_pill(c, hover == Some(Hit::LaptopKb), x, bw);
+    laptop_kb_icon(c, x + bw / 2.0, t.height as f32 / 2.0, off);
+    hits.items.push((Hit::LaptopKb, x, x + bw));
+    bw
+}
+
+/// A small keyboard: a rounded slab, two rows of keys and a space bar; struck through, in the
+/// accent, while the laptop keyboard is off
+fn laptop_kb_icon(c: &mut Ctx, cx: f32, cy: f32, off: bool) {
+    let t = c.theme;
+    let col = if off { t.accent } else { t.fg };
+    let (w, h) = (20.0, 13.0);
+    let (x, y) = (cx - w / 2.0, cy - h / 2.0);
+    c.rounded(x, y, w, h, 3.0, col);
+    let bg = t.bg;
+    c.rounded(x + 1.5, y + 1.5, w - 3.0, h - 3.0, 1.8, bg);
+    for row in 0..2 {
+        for k in 0..5 {
+            c.rounded(x + 3.2 + k as f32 * 2.9, y + 3.2 + row as f32 * 2.6, 1.8, 1.6, 0.4, col);
+        }
+    }
+    c.rounded(x + 6.0, y + h - 4.2, w - 12.0, 1.6, 0.6, col);
+    if off {
+        c.stroke(3.6, bg, |pb, s| {
+            pb.move_to((cx - 10.0) * s, (cy - 9.0) * s);
+            pb.line_to((cx + 10.0) * s, (cy + 9.0) * s);
+        });
+        c.stroke(1.6, col, |pb, s| {
+            pb.move_to((cx - 10.0) * s, (cy - 9.0) * s);
+            pb.line_to((cx + 10.0) * s, (cy + 9.0) * s);
+        });
+    }
 }
 
 /// The critters sitting in the bar, then the typing speed
@@ -811,6 +861,12 @@ fn item_v(c: &mut Ctx, md: Module, m: &Model, hover: Option<Hit>, y: f32, hits: 
                 });
             }
             (Hit::Notifs, 30.0)
+        }
+        Module::LaptopKeyboard => {
+            let Some(off) = m.laptop_kb else { return 0.0 };
+            hover_pill_v(c, hover == Some(Hit::LaptopKb), y, 30.0);
+            laptop_kb_icon(c, w / 2.0, y + 15.0, off);
+            (Hit::LaptopKb, 30.0)
         }
         Module::Battery => {
             let Some(b) = &m.battery else { return 0.0 };
