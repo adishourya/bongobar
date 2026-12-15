@@ -126,8 +126,6 @@ pub struct App {
     frame_check: bool,
     /// The output the bar is on, where the frame goes
     bar_output: Option<wl_output::WlOutput>,
-    /// The critters and sleeping cat hanging over a side bar's edge
-    perches: Vec<Perch>,
     /// Time zero for the cat's clock
     epoch: std::time::Instant,
     /// The cat is asleep in the bar (saved, so a restart leaves it there)
@@ -191,18 +189,6 @@ struct CatSurf {
     seen: Option<(f64, (f32, f32))>,
 }
 
-/// A side bar's critters or sleeping cat, drawn over the bar's edge
-struct Perch {
-    panel: Panel,
-    /// Which item: `Hit::Cat` or `Hit::Pet`
-    hit: bar::Hit,
-    /// Its slot in the bar, logical: (top, height)
-    at: (i32, u32),
-    /// Made for a bar on the right
-    right: bool,
-    dirty: bool,
-}
-
 /// One edge of the frame
 struct FrameSurf {
     panel: Panel,
@@ -239,7 +225,6 @@ enum Surf {
     Centre,
     Floater(usize),
     Frame(usize),
-    Perch(usize),
 }
 
 impl App {
@@ -256,8 +241,6 @@ impl App {
             Some(Surf::Centre)
         } else if let Some(i) = self.frames.iter().position(|f| f.panel.surface() == s) {
             Some(Surf::Frame(i))
-        } else if let Some(i) = self.perches.iter().position(|f| f.panel.surface() == s) {
-            Some(Surf::Perch(i))
         } else {
             self.floaters.iter().position(|f| f.panel.surface() == s).map(Surf::Floater)
         }
@@ -267,7 +250,7 @@ impl App {
         match which {
             Surf::Toasts => self.toasts.as_mut(),
             Surf::Centre => self.centre.as_mut(),
-            Surf::Bar | Surf::Tooltip | Surf::Cat | Surf::Floater(_) | Surf::Frame(_) | Surf::Perch(_) => None,
+            Surf::Bar | Surf::Tooltip | Surf::Cat | Surf::Floater(_) | Surf::Frame(_) => None,
         }
     }
 
@@ -736,13 +719,6 @@ impl App {
                     f.dirty = true;
                 }
             }
-            Some(Surf::Perch(i)) => {
-                let f = &mut self.perches[i];
-                if f.panel.scale120 != scale120 {
-                    f.panel.scale120 = scale120;
-                    f.dirty = true;
-                }
-            }
             _ => {}
         }
     }
@@ -842,10 +818,7 @@ impl App {
         if drew {
             // a resize rasterises every size it passes through; keep only the ones on screen
             let mut keep: Vec<u32> = self.floaters.iter().map(|f| (f.panel.w as f32 * f.panel.scale()).round() as u32).collect();
-            let t = &self.theme;
-            for w in [t.critter_w, t.critter_side_w, t.critter_side_w.min(t.width as f32 - 6.0)] {
-                keep.push((w * self.bar.scale()).round() as u32);
-            }
+            keep.push((self.theme.critter_w * self.bar.scale()).round() as u32);
             self.art.forget_sizes_except(&keep);
         }
         if let Some(p) = self.toasts.as_mut().filter(|p| p.dirty && p.panel.configured) {
@@ -880,10 +853,7 @@ impl App {
             self.bar_hits = bar::draw(&mut ctx, len, &self.model, self.bar_hover);
             self.bar.present(&self.g.shm);
             self.place_tooltip();
-            self.reconcile_perches();
-            self.perches.iter_mut().for_each(|p| p.dirty = true);
         }
-        self.draw_perches();
         if let Some(p) = self.tooltip.as_mut().filter(|p| p.dirty && p.panel.configured) {
             p.dirty = false;
             let (s, w, h) = (p.panel.scale(), p.panel.w as f32, p.panel.h as f32);
@@ -907,9 +877,6 @@ impl App {
             self.tooltip = None;
             return;
         };
-        // beside a perched drawing, past its overhang
-        let perched = t.perched() && matches!(self.bar_hover, Some(bar::Hit::Cat | bar::Hit::Pet));
-        let gap = 6 + if perched { (bar::perch_width(t) - t.width as f32).max(0.0).ceil() as i32 } else { 0 };
         let s = self.bar.scale();
         let tw = (self.text.width(&text, t.text_size * s) / s).ceil() as u32;
         let (w, h) = (tw + 20, 28);
@@ -917,7 +884,7 @@ impl App {
         let side = if t.edge == theme::Edge::Left { Anchor::LEFT } else { Anchor::RIGHT };
         match self.tooltip.as_mut() {
             Some(p) => {
-                p.panel.layer.set_margin(top, gap, 0, gap);
+                p.panel.layer.set_margin(top, 6, 0, 6);
                 p.panel.resize(w, h);
                 p.panel.surface().commit();
                 if p.text != text {
@@ -935,7 +902,7 @@ impl App {
                         anchor: Anchor::TOP | side,
                         size: (w, h),
                         exclusive: 0,
-                        margin: (top, gap, 0, gap),
+                        margin: (top, 6, 0, 6),
                         keyboard: KeyboardInteractivity::None,
                     },
                 );
@@ -1020,29 +987,8 @@ fn snapshot(path: &str, hover: Option<&str>) {
         None => None,
     };
     let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
-    let hits = bar::draw(&mut ctx, len, &model, hover);
+    bar::draw(&mut ctx, len, &model, hover);
     pm.save_png(path).expect("png");
-
-    // A side bar as on screen, beside a lighter window: the critters and the cat on their perches
-    if theme.perched() {
-        let pw = bar::perch_width(&theme);
-        let sw = w + pw + 40.0;
-        let right = theme.edge == theme::Edge::Right;
-        let mut screen = tiny_skia::Pixmap::new((sw * s).ceil() as u32, (h * s).ceil() as u32).expect("pixmap");
-        screen.fill(tiny_skia::Color::from_rgba8(0x3a, 0x3f, 0x4b, 255));
-        let at = |x: f32, width: f32| if right { ((sw - x - width) * s).round() as i32 } else { (x * s).round() as i32 };
-        let id = tiny_skia::Transform::identity();
-        let paint = tiny_skia::PixmapPaint::default();
-        screen.draw_pixmap(at(0.0, w), 0, pm.as_ref(), &paint, id, None);
-        for hit in [bar::Hit::Cat, bar::Hit::Pet] {
-            let Some((y0, y1)) = hits.span(hit) else { continue };
-            let mut one = tiny_skia::Pixmap::new((pw * s).ceil() as u32, ((y1 - y0) * s).ceil() as u32).expect("pixmap");
-            let mut ctx = bar::Ctx { pm: &mut one, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
-            bar::perch(&mut ctx, &model, hit, pw);
-            screen.draw_pixmap(at(0.0, pw), (y0 * s).round() as i32, one.as_ref(), &paint, id, None);
-        }
-        screen.save_png(path.replace(".png", "-perch.png")).expect("png");
-    }
     if theme.vertical()
         && let Some(d) = bar::detail(&theme, &model, hover)
     {
@@ -1258,7 +1204,6 @@ fn main() {
         frame_made: None,
         frame_check: true,
         bar_output: None,
-        perches: Vec::new(),
         epoch: std::time::Instant::now(),
         cat_docked: cat_docked_saved(),
         cat_out_at: None,
@@ -1462,8 +1407,6 @@ impl LayerShellHandler for App {
             // its output went: made again where the bar is next
             self.frames.clear();
             self.frame_made = None;
-        } else if self.perches.iter().any(|f| &f.panel.layer == layer) {
-            self.perches.retain(|f| &f.panel.layer != layer);
         } else {
             self.floaters.retain(|f| &f.panel.layer != layer);
         }
@@ -1511,12 +1454,6 @@ impl LayerShellHandler for App {
             }
         }
         if let Some(f) = self.frames.iter_mut().find(|f| &f.panel.layer == layer) {
-            (f.panel.w, f.panel.h) = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
-            f.panel.configured = true;
-            f.dirty = true;
-            return;
-        }
-        if let Some(f) = self.perches.iter_mut().find(|f| &f.panel.layer == layer) {
             (f.panel.w, f.panel.h) = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
             f.panel.configured = true;
             f.dirty = true;
@@ -1570,12 +1507,6 @@ impl PointerHandler for App {
                 Some(w @ (Surf::Toasts | Surf::Centre)) => self.popup_pointer(w, ev),
                 Some(Surf::Floater(i)) => self.floater_pointer(i, ev),
                 Some(Surf::Cat) => self.cat_pointer_event(ev),
-                Some(Surf::Perch(i)) => {
-                    // as if on the bar: the item's slot starts at the perch's top
-                    let mut ev = ev.clone();
-                    ev.position.1 += self.perches[i].at.0 as f64;
-                    self.bar_pointer(&ev);
-                }
                 Some(Surf::Tooltip | Surf::Frame(_)) | None => {}
             }
         }
@@ -2104,80 +2035,6 @@ impl App {
             // clicks go through to whatever is under it
             panel.set_input(&self.g, (0, 0, 0, 0));
             self.frames.push(FrameSurf { panel, edge, corners, dirty: true });
-        }
-    }
-
-    /// Makes, moves or drops the perches to match the items in the bar just drawn
-    fn reconcile_perches(&mut self) {
-        let t = &self.theme;
-        let right = t.edge == theme::Edge::Right;
-        let want: Vec<(bar::Hit, (i32, u32))> = if t.perched() && self.bar_output.is_some() {
-            [bar::Hit::Cat, bar::Hit::Pet]
-                .into_iter()
-                .filter_map(|hit| {
-                    let (y0, y1) = self.bar_hits.span(hit)?;
-                    Some((hit, (y0.round() as i32, (y1 - y0).round().max(1.0) as u32)))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let pw = bar::perch_width(t).ceil() as u32;
-        self.perches.retain(|p| p.right == right && want.iter().any(|(h, _)| *h == p.hit));
-        for (hit, at) in want {
-            let input = |p: &Panel| {
-                // the bar's part, and the drawing over the edge; around it, clicks reach windows
-                let (x0, x1) = bar::perch_art(t, pw as f32);
-                let bw = t.width as i32;
-                let (bx, ax) = if right { (pw as i32 - bw, x0.floor() as i32) } else { (0, 0) };
-                let aw = if right { pw as i32 - ax } else { x1.ceil() as i32 };
-                if let Ok(region) = smithay_client_toolkit::compositor::Region::new(&self.g.compositor) {
-                    region.add(bx, 0, bw, at.1 as i32);
-                    region.add(ax, 0, aw, at.1 as i32);
-                    p.surface().set_input_region(Some(region.wl_region()));
-                }
-            };
-            match self.perches.iter_mut().find(|p| p.hit == hit) {
-                Some(p) if p.at == at && p.panel.w == pw => {}
-                Some(p) => {
-                    p.at = at;
-                    p.panel.layer.set_margin(at.0, 0, 0, 0);
-                    input(&p.panel);
-                    p.panel.reshape(Anchor::TOP | if right { Anchor::RIGHT } else { Anchor::LEFT }, (pw, at.1), -1);
-                }
-                None => {
-                    let mut panel = Panel::new_on(
-                        &self.g,
-                        &self.qh,
-                        Spec {
-                            namespace: "bongobar-perch",
-                            layer: Layer::Top,
-                            anchor: Anchor::TOP | if right { Anchor::RIGHT } else { Anchor::LEFT },
-                            size: (pw, at.1),
-                            exclusive: -1,
-                            margin: (at.0, 0, 0, 0),
-                            keyboard: KeyboardInteractivity::None,
-                        },
-                        self.bar_output.as_ref(),
-                    );
-                    panel.scale120 = self.bar.scale120;
-                    input(&panel);
-                    panel.surface().commit();
-                    self.perches.push(Perch { panel, hit, at, right, dirty: true });
-                }
-            }
-        }
-    }
-
-    fn draw_perches(&mut self) {
-        for p in self.perches.iter_mut().filter(|p| p.dirty && p.panel.configured) {
-            p.dirty = false;
-            let (s, w) = (p.panel.scale(), p.panel.w as f32);
-            let pm = p.panel.canvas();
-            draw::clear(pm, draw::Rgba(0, 0, 0, 0));
-            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
-            bar::perch(&mut ctx, &self.model, p.hit, w);
-            p.panel.present(&self.g.shm);
         }
     }
 

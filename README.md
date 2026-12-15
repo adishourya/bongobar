@@ -37,9 +37,7 @@ it goes to sleep in the bar, as above.
   compositor. `bongobar ipc laptop-keyboard [on|off|toggle]`.
 - **Layout:** the bar runs along the top, bottom, left or right edge (`bar.position`). Any item can
   go left, centre or right (top, middle, bottom on a side bar), in any order, or be left out. On a
-  side bar items stack, the clock splits over two lines and hover details show in a tooltip. The
-  critters and the sleeping cat keep their size there (`critters.side_size`), perched on the bar
-  and hanging over its edge.
+  side bar items stack, the clock splits over two lines and hover details show in a tooltip.
 - **Frame** (`bar.frame`, off by default): a band in the bar's colour along the other three
   screen edges, rounded on the inside, so the bar and the frame ring the screen. Windows stay
   within it; clicks pass through it.

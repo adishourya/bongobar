@@ -467,63 +467,11 @@ fn docked_cat_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y: f32) -> f32 {
     let Some(frame) = m.cat else { return 0.0 };
     let w = c.theme.width as f32;
     let (bx0, by0, bx1, by1) = crate::roamer::SLEEP_BOX;
-    let k = side_w(c.theme) / (bx1 - bx0);
+    let k = (w - 10.0) / (bx1 - bx0);
     let h = (by1 - by0) * k + 12.0;
     hover_pill_v(c, hover == Some(Hit::Pet), y, h);
-    if !c.theme.perched() {
-        sleeping_cat(c, frame, k, (w - (bx1 - bx0) * k) / 2.0 - bx0 * k, y + 6.0 - by0 * k);
-    }
+    sleeping_cat(c, frame, k, 5.0 - bx0 * k, y + 6.0 - by0 * k);
     h
-}
-
-/// How wide the critters and the cat are on a side bar: `side_size`, or the bar's width when
-/// that is smaller and they fit in it
-fn side_w(t: &Theme) -> f32 {
-    if t.perched() { t.critter_side_w } else { t.critter_side_w.min(t.width as f32 - 6.0) }
-}
-
-/// Room around a perched drawing on its surface
-const PERCH_INSET: f32 = 4.0;
-
-/// The width of the surface a perched item is drawn on
-pub fn perch_width(t: &Theme) -> f32 {
-    t.critter_side_w + 2.0 * PERCH_INSET
-}
-
-/// A side bar's critters (`Hit::Cat`) or sleeping cat (`Hit::Pet`) on their own surface, `w`
-/// wide, from the top of the item's slot in the bar. The drawing starts in the bar, at the edge
-/// of the screen, and hangs over the bar's inner edge.
-pub fn perch(c: &mut Ctx, m: &Model, hit: Hit, w: f32) {
-    let t = c.theme;
-    let size = t.critter_side_w;
-    let x = if t.edge == crate::theme::Edge::Right { w - PERCH_INSET - size } else { PERCH_INSET };
-    let s = c.s;
-    match hit {
-        Hit::Cat => {
-            let ch = size * crate::art::ASPECT;
-            let mut cy = 5.0;
-            for kind in &m.docked {
-                if !c.dry {
-                    let pose = crate::art::Pose { paw: m.paw, stroke: m.stroke };
-                    crate::art::draw_critter(c.pm, c.art, t, kind, pose, (x * s).round() as i32, (cy * s).round() as i32, (size * s).round() as u32);
-                }
-                cy += ch + 2.0;
-            }
-        }
-        Hit::Pet => {
-            let Some(frame) = m.cat else { return };
-            let (bx0, by0, bx1, _) = crate::roamer::SLEEP_BOX;
-            let k = size / (bx1 - bx0);
-            sleeping_cat(c, frame, k, x - bx0 * k, 6.0 - by0 * k);
-        }
-        _ => {}
-    }
-}
-
-/// Where, on a perch surface `w` wide, the drawing is: (x0, x1), logical
-pub fn perch_art(t: &Theme, w: f32) -> (f32, f32) {
-    let x = if t.edge == crate::theme::Edge::Right { w - PERCH_INSET - t.critter_side_w } else { PERCH_INSET };
-    (x, x + t.critter_side_w)
 }
 
 /// The sleeping cat's frame, its canvas scaled by `k` with its top-left at (x, y), logical
@@ -914,7 +862,7 @@ fn clock_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y: f32) -> f32 {
 fn critters_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y: f32) -> f32 {
     let t = c.theme;
     let w = t.width as f32;
-    let size = side_w(t);
+    let size = t.critter_w.min(w - 6.0);
     let ch = size * crate::art::ASPECT;
     let ts = t.text_size - 2.0;
     let wpm = if t.show_wpm { m.wpm.to_string() } else { String::new() };
@@ -924,7 +872,7 @@ fn critters_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y: f32) -> f32 {
     let mut cy = y + 5.0;
     let s = c.s;
     for kind in &m.docked {
-        if !c.dry && !t.perched() {
+        if !c.dry {
             let pose = crate::art::Pose { paw: m.paw, stroke: m.stroke };
             crate::art::draw_critter(c.pm, c.art, t, kind, pose, ((w - size) / 2.0 * s).round() as i32, (cy * s).round() as i32, (size * s).round() as u32);
         }
@@ -966,28 +914,5 @@ mod tests {
         assert!((c0 + c1 - 900.0).abs() < 2.0, "clock centred: {c0}..{c1}");
         assert_eq!(hits.span(Hit::Notifs).unwrap().1, 900.0 - theme.padding);
         assert_eq!(hits.at(c0 + 1.0), Some(Hit::Clock));
-    }
-
-    /// On a side bar the critters and the cat take `side_size`: past the bar's width they perch,
-    /// drawn on their own surfaces, with their slots still sized for them
-    #[test]
-    fn side_bar_critters_perch() {
-        let theme = Theme::parse("[bar]\nposition = \"left\"\nwidth = 44\n[critters]\nside_size = 64").unwrap();
-        assert!(theme.perched());
-        assert!(!Theme::parse("[bar]\nposition = \"left\"\nwidth = 44\n[critters]\nside_size = 30").unwrap().perched());
-        assert!(!Theme::parse("[critters]\nside_size = 64").unwrap().perched(), "top bars never perch");
-        let Some(font) = crate::theme::font_path(&theme.font) else { return };
-        let mut text = Text::load(&font).unwrap();
-        let mut art = crate::art::Art::new(None);
-        let mut pm = Pixmap::new(44, 900).unwrap();
-        let m = Model { docked: vec!["bongo".into()], cat: Some(0), ..Default::default() };
-        let mut c = Ctx { pm: &mut pm, text: &mut text, s: 1.0, theme: &theme, art: &mut art, dry: true };
-        let hits = draw(&mut c, 900.0, &m, None);
-        let (c0, c1) = hits.span(Hit::Cat).unwrap();
-        assert!(c1 - c0 >= 64.0 * crate::art::ASPECT, "critter slot {}", c1 - c0);
-        let (bx0, by0, bx1, by1) = crate::roamer::SLEEP_BOX;
-        let (p0, p1) = hits.span(Hit::Pet).unwrap();
-        assert!(p1 - p0 >= (by1 - by0) * 64.0 / (bx1 - bx0), "cat slot {}", p1 - p0);
-        assert_eq!(perch_art(&theme, perch_width(&theme)), (4.0, 68.0));
     }
 }

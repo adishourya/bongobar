@@ -342,9 +342,6 @@ impl Default for BatteryFile {
 struct CrittersFile {
     /// Width of a critter docked in the bar
     bar_size: f32,
-    /// On a bar at the side: their width, and the sleeping cat's; past the bar's width they hang
-    /// over its edge
-    side_size: f32,
     show_wpm: bool,
     /// The keyboard the critters bang on
     keyboard: bool,
@@ -355,7 +352,7 @@ struct CrittersFile {
 
 impl Default for CrittersFile {
     fn default() -> Self {
-        CrittersFile { bar_size: 38.0, side_size: 64.0, show_wpm: true, keyboard: true, keyboard_colour: None, key_lit: None }
+        CrittersFile { bar_size: 38.0, show_wpm: true, keyboard: true, keyboard_colour: None, key_lit: None }
     }
 }
 
@@ -446,8 +443,6 @@ pub struct Theme {
     pub bat_percent: bool,
 
     pub critter_w: f32,
-    /// The critters' and sleeping cat's width on a side bar
-    pub critter_side_w: f32,
     pub keyboard: bool,
     pub keyboard_slab: Rgba,
     pub key_lit: Rgba,
@@ -595,7 +590,6 @@ impl Theme {
             bat_percent: f.battery.show_percent,
 
             critter_w: f.critters.bar_size.clamp(16.0, 200.0),
-            critter_side_w: f.critters.side_size.clamp(16.0, 200.0),
             show_wpm: f.critters.show_wpm,
             keyboard: f.critters.keyboard,
             keyboard_slab: or(f.critters.keyboard_colour, Colour(Rgba::hex(0x3a3a3c))),
@@ -644,12 +638,6 @@ impl Theme {
 
     pub fn vertical(&self) -> bool {
         matches!(self.edge, Edge::Left | Edge::Right)
-    }
-
-    /// On a side bar, the critters and the sleeping cat wider than the bar: they are drawn on
-    /// their own surfaces hanging over its edge
-    pub fn perched(&self) -> bool {
-        self.vertical() && self.critter_side_w > self.width as f32 - 8.0
     }
 
     pub fn bottom(&self) -> bool {
