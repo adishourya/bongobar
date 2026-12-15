@@ -903,7 +903,7 @@ mod tests {
         let mut text = Text::load(&font).unwrap();
         let mut art = crate::art::Art::new(None);
         let mut pm = Pixmap::new(44, 900).unwrap();
-        let m = Model { time: "17\n22".into(), ws: crate::hypr::Workspaces { active: 2, occupied: vec![1] }, ..Default::default() };
+        let m = Model { time: "17\n22".into(), ws: crate::hypr::Workspaces { active: 2, occupied: vec![1], ..Default::default() }, ..Default::default() };
         let mut c = Ctx { pm: &mut pm, text: &mut text, s: 1.0, theme: &theme, art: &mut art, dry: false };
         let hits = draw(&mut c, 900.0, &m, None);
         let (w0, w1) = hits.span(Hit::Workspaces).unwrap();

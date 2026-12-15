@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn states() {
-        let ws = Workspaces { occupied: vec![1, 2], active: 2 };
+        let ws = Workspaces { occupied: vec![1, 2], active: 2, ..Default::default() };
         assert_eq!([state(&ws, 1), state(&ws, 2), state(&ws, 3)], [OCCUPIED, ACTIVE, EMPTY]);
     }
 }

@@ -84,12 +84,9 @@ pub struct App {
     critters: critters::Critters,
     paw_timer: bool,
 
-    bar: Panel,
-    bar_dirty: bool,
-    bar_hits: bar::Hits,
-    bar_hover: Option<bar::Hit>,
-    /// The hover details of a bar on the left or right, beside it
-    tooltip: Option<Tooltip>,
+    /// One bar on each display
+    bars: Vec<BarSurf>,
+    /// What every bar shows; each sets its own monitor's workspace in it while drawing
     model: bar::Model,
     ws_dirty: bool,
     hypr_buf: Vec<u8>,
@@ -118,14 +115,10 @@ pub struct App {
     cat_hidden: bool,
     /// The cat's surface may need making, dropping or changing
     cat_check: bool,
-    /// The frame along the other screen edges (bar.frame), one surface per edge
-    frames: Vec<FrameSurf>,
-    /// What the frames were made for: the bar's edge, the band's width, the corners' radius
-    frame_made: Option<(theme::Edge, u32, u32)>,
     /// The frames may need making, dropping or redrawing
     frame_check: bool,
-    /// The output the bar is on, where the frame goes
-    bar_output: Option<wl_output::WlOutput>,
+    /// The display the roaming cat lives on, by connector name (else the first)
+    cat_on: Option<String>,
     /// Time zero for the cat's clock
     epoch: std::time::Instant,
     /// The cat is asleep in the bar (saved, so a restart leaves it there)
@@ -135,12 +128,31 @@ pub struct App {
     /// Its breathing in the bar
     dock_timer: Option<RegistrationToken>,
     dock_tick: usize,
-    /// The workspace slots on their way between looks
-    ws_anim: wsanim::Anim,
-    /// Redraws the bar while a slot moves
+    /// Redraws the bars while a workspace slot moves
     ws_timer: Option<RegistrationToken>,
 
     exit: bool,
+}
+
+/// The bar on one display, and what goes with it there
+struct BarSurf {
+    output: wl_output::WlOutput,
+    /// Its display's connector name (HDMI-A-1), as Hyprland names monitors
+    name: String,
+    panel: Panel,
+    dirty: bool,
+    hits: bar::Hits,
+    hover: Option<bar::Hit>,
+    /// The hover details of a bar on the left or right, beside it
+    tooltip: Option<Tooltip>,
+    /// The workspace shown on its display
+    ws_active: i32,
+    /// Its workspace slots on their way between looks
+    ws_anim: wsanim::Anim,
+    /// The frame along its display's other edges (bar.frame), one surface per edge
+    frames: Vec<FrameSurf>,
+    /// What the frames were made for: the bar's edge, the band's width, the corners' radius
+    frame_made: Option<(theme::Edge, u32, u32)>,
 }
 
 /// A notification surface and what is drawn on it
@@ -158,7 +170,6 @@ impl Popup {
     }
 }
 
-/// A floating critter's surface; x, y and size are logical and mirror its saved Companion
 struct Tooltip {
     panel: Panel,
     text: String,
@@ -166,6 +177,8 @@ struct Tooltip {
 }
 
 struct CatSurf {
+    /// The display its surface is on
+    output: wl_output::WlOutput,
     roamer: roamer::Roamer,
     panel: Panel,
     /// Its frames at the surface's size, made on first draw
@@ -197,8 +210,11 @@ struct FrameSurf {
     dirty: bool,
 }
 
+/// A floating critter's surface; x, y and size are logical and mirror its saved Companion
 struct Floater {
     id: String,
+    /// The display its surface was made on (a surface can't move to another)
+    output: String,
     kind: String,
     x: f64,
     y: f64,
@@ -218,29 +234,35 @@ enum Drag {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Surf {
-    Bar,
-    Tooltip,
+    Bar(usize),
+    Tooltip(usize),
     Cat,
     Toasts,
     Centre,
     Floater(usize),
-    Frame(usize),
+    /// A bar's, one of its edges
+    Frame(usize, usize),
 }
 
 impl App {
     fn which(&self, s: &wl_surface::WlSurface) -> Option<Surf> {
-        if self.bar.surface() == s {
-            Some(Surf::Bar)
-        } else if self.tooltip.as_ref().is_some_and(|p| p.panel.surface() == s) {
-            Some(Surf::Tooltip)
-        } else if self.cat.as_ref().is_some_and(|c| c.panel.surface() == s) {
+        for (i, b) in self.bars.iter().enumerate() {
+            if b.panel.surface() == s {
+                return Some(Surf::Bar(i));
+            }
+            if b.tooltip.as_ref().is_some_and(|p| p.panel.surface() == s) {
+                return Some(Surf::Tooltip(i));
+            }
+            if let Some(j) = b.frames.iter().position(|f| f.panel.surface() == s) {
+                return Some(Surf::Frame(i, j));
+            }
+        }
+        if self.cat.as_ref().is_some_and(|c| c.panel.surface() == s) {
             Some(Surf::Cat)
         } else if self.toasts.as_ref().is_some_and(|p| p.panel.surface() == s) {
             Some(Surf::Toasts)
         } else if self.centre.as_ref().is_some_and(|p| p.panel.surface() == s) {
             Some(Surf::Centre)
-        } else if let Some(i) = self.frames.iter().position(|f| f.panel.surface() == s) {
-            Some(Surf::Frame(i))
         } else {
             self.floaters.iter().position(|f| f.panel.surface() == s).map(Surf::Floater)
         }
@@ -250,7 +272,7 @@ impl App {
         match which {
             Surf::Toasts => self.toasts.as_mut(),
             Surf::Centre => self.centre.as_mut(),
-            Surf::Bar | Surf::Tooltip | Surf::Cat | Surf::Floater(_) | Surf::Frame(_) => None,
+            Surf::Bar(_) | Surf::Tooltip(_) | Surf::Cat | Surf::Floater(_) | Surf::Frame(..) => None,
         }
     }
 
@@ -264,7 +286,7 @@ impl App {
         if count != self.model.notif_count || dnd != self.model.dnd {
             self.model.notif_count = count;
             self.model.dnd = dnd;
-            self.bar_dirty = true;
+            self.bars_dirty();
         }
 
         if let Some(t) = self.expiry.take() {
@@ -287,7 +309,8 @@ impl App {
                 .ok();
         }
 
-        let s = self.bar.scale();
+        let scale120 = self.scale120();
+        let s = scale120 as f32 / 120.0;
         // Toasts
         // none while the panel is open: it lists them all, and they would sit on its header
         let shown: Vec<_> = if self.centre.is_some() { Vec::new() } else { toasts.into_iter().take(self.theme.toasts_max).collect() };
@@ -314,7 +337,7 @@ impl App {
                 ))
             });
             if !p.panel.configured && p.cards.is_empty() {
-                p.panel.scale120 = self.bar.scale120;
+                p.panel.scale120 = scale120;
             }
             p.panel.resize(toast_w as u32, h);
             p.cards = cards;
@@ -330,51 +353,154 @@ impl App {
         }
     }
 
-    fn output_size(&self) -> Option<(f64, f64)> {
-        let o = self.output.outputs().next()?;
-        let (w, h) = self.output.info(&o)?.logical_size?;
-        Some((w as f64, h as f64))
+    /// Every bar needs drawing again
+    fn bars_dirty(&mut self) {
+        self.bars.iter_mut().for_each(|b| b.dirty = true);
     }
 
-    /// Creates, moves, resizes and drops floating surfaces to match the critter list. Critters
-    /// never placed go to the bottom-right corner, each left of the one before.
+    /// The scale new surfaces start at until the compositor says theirs: the first bar's
+    fn scale120(&self) -> u32 {
+        self.bars.first().map_or(120, |b| b.panel.scale120)
+    }
+
+    /// The bar on an output
+    fn bar_on(&self, o: &wl_output::WlOutput) -> Option<usize> {
+        self.bars.iter().position(|b| &b.output == o)
+    }
+
+    /// The displays with their connector names and logical sizes
+    fn displays(&self) -> Vec<(String, wl_output::WlOutput, (f64, f64))> {
+        self.output
+            .outputs()
+            .filter_map(|o| {
+                let info = self.output.info(&o)?;
+                let (w, h) = info.logical_size?;
+                Some((info.name?, o, (w as f64, h as f64)))
+            })
+            .collect()
+    }
+
+    /// The focused display's connector name: Hyprland says; elsewhere, the first display
+    fn focused_display(&self) -> Option<String> {
+        let all = self.displays();
+        self.hyprland
+            .then(hypr::focused_monitor)
+            .flatten()
+            .filter(|n| all.iter().any(|d| &d.0 == n))
+            .or_else(|| all.into_iter().next().map(|d| d.0))
+    }
+
+    /// Puts a bar on a display that has none
+    fn make_bar(&mut self, output: wl_output::WlOutput) {
+        if self.bar_on(&output).is_some() {
+            return;
+        }
+        let name = self.output.info(&output).and_then(|i| i.name).unwrap_or_default();
+        let panel = Panel::new_on(&self.g, &self.qh, bar_spec(&self.theme), Some(&output));
+        let ws_active = self.model.ws.active_on(&name);
+        self.bars.push(BarSurf {
+            output,
+            name,
+            panel,
+            dirty: true,
+            hits: bar::Hits::default(),
+            hover: None,
+            tooltip: None,
+            ws_active,
+            ws_anim: wsanim::Anim::new(self.theme.ws.animate),
+            frames: Vec::new(),
+            frame_made: None,
+        });
+        self.frame_check = true;
+        self.retarget_ws();
+    }
+
+    /// Creates, moves, resizes and drops floating surfaces to match the critter list. Each
+    /// critter floats on its own display; critters never placed go to that display's
+    /// bottom-right corner, each left of the one before.
     fn reconcile_floaters(&mut self) {
         let wanted: Vec<critters::Companion> = self.critters.floating().cloned().collect();
         self.floaters.retain(|f| wanted.iter().any(|c| c.id == f.id));
-        let mut placed = false;
-        let mut next_x: Option<f64> = None;
+        let displays = self.displays();
+        if displays.is_empty() {
+            return;
+        }
+        // asked of Hyprland only when a critter needs somewhere to go
+        let mut focused: Option<Option<String>> = None;
+        let mut changed = false;
         for mut c in wanted {
+            if self.floaters.iter().any(|f| f.id == c.id && f.drag.is_some()) {
+                continue;
+            }
+            // one saved before critters kept their display: the display its position fits on
+            if c.output.is_none() {
+                let fit = critters::fitting_output(c.x, c.y, displays.iter().map(|(n, _, s)| (n.as_str(), *s))).map(str::to_string);
+                let Some(name) = fit.or_else(|| focused.get_or_insert_with(|| self.focused_display()).clone()) else { continue };
+                c.output = Some(name.clone());
+                if let Some(saved) = self.critters.get_mut(&c.id) {
+                    saved.output = Some(name);
+                }
+                changed = true;
+            }
+            // its display unplugged: on the focused one meanwhile, its own still saved
+            let own = c.output.clone().unwrap_or_default();
+            let shown_on = match displays.iter().find(|d| d.0 == own) {
+                Some(d) => d,
+                None => {
+                    let f = focused.get_or_insert_with(|| self.focused_display()).clone();
+                    match displays.iter().find(|d| Some(&d.0) == f.as_ref()) {
+                        Some(d) => d,
+                        None => &displays[0],
+                    }
+                }
+            };
+            let (name, out, (ow, oh)) = (shown_on.0.clone(), shown_on.1.clone(), shown_on.2);
             let h = (c.size * art::ASPECT as f64).round();
             if c.x < 0.0 || c.y < 0.0 {
-                let Some((ow, oh)) = self.output_size() else { continue };
-                let right = next_x.unwrap_or(ow - 40.0);
-                c.x = (right - c.size).max(0.0);
+                // the bottom-right corner, left of any critter already there
                 c.y = (oh - h - 40.0).max(0.0);
-                next_x = Some(c.x - 8.0);
+                c.x = (ow - 40.0 - c.size).max(0.0);
+                let others: Vec<(f64, f64, f64)> = self
+                    .critters
+                    .floating()
+                    .filter(|o| o.id != c.id && o.x >= 0.0 && o.output.as_deref() == Some(name.as_str()))
+                    .map(|o| (o.x, o.y, o.size))
+                    .collect();
+                while let Some(&(ox, _, _)) = others.iter().find(|(ox, oy, os)| c.x < ox + os && *ox < c.x + c.size && c.y < oy + os * art::ASPECT as f64 && *oy < c.y + h) {
+                    if ox - 8.0 - c.size < 0.0 {
+                        break;
+                    }
+                    c.x = ox - 8.0 - c.size;
+                }
                 if let Some(saved) = self.critters.get_mut(&c.id) {
                     (saved.x, saved.y) = (c.x, c.y);
                 }
-                placed = true;
+                changed = true;
             }
-            if let Some(f) = self.floaters.iter_mut().find(|f| f.id == c.id) {
-                if f.drag.is_some() {
+            // kept on screen (a smaller display than the one it was put on, say), not saved
+            c.x = c.x.min((ow - c.size).max(0.0));
+            c.y = c.y.min((oh - h).max(0.0));
+            if let Some(i) = self.floaters.iter().position(|f| f.id == c.id) {
+                let f = &mut self.floaters[i];
+                if f.output == name {
+                    if (f.x, f.y) != (c.x, c.y) {
+                        (f.x, f.y) = (c.x, c.y);
+                        f.panel.move_to(c.x as i32, c.y as i32);
+                    }
+                    if f.size != c.size {
+                        f.size = c.size;
+                        f.panel.resize(c.size as u32, h as u32);
+                    }
+                    if f.kind != c.kind {
+                        f.kind = c.kind.clone();
+                        f.dirty = true;
+                    }
                     continue;
                 }
-                if (f.x, f.y) != (c.x, c.y) {
-                    (f.x, f.y) = (c.x, c.y);
-                    f.panel.move_to(c.x as i32, c.y as i32);
-                }
-                if f.size != c.size {
-                    f.size = c.size;
-                    f.panel.resize(c.size as u32, h as u32);
-                }
-                if f.kind != c.kind {
-                    f.kind = c.kind.clone();
-                    f.dirty = true;
-                }
-                continue;
+                // on another display now: made again there
+                self.floaters.remove(i);
             }
-            let mut panel = Panel::new(
+            let mut panel = Panel::new_on(
                 &self.g,
                 &self.qh,
                 Spec {
@@ -387,12 +513,23 @@ impl App {
                     margin: (c.y as i32, 0, 0, c.x as i32),
                     keyboard: KeyboardInteractivity::None,
                 },
+                Some(&out),
             );
-            panel.scale120 = self.bar.scale120;
-            self.floaters.push(Floater { id: c.id, kind: c.kind, x: c.x, y: c.y, size: c.size, panel, hover: None, drag: None, dirty: true });
+            panel.scale120 = self.bar_on(&out).map_or_else(|| self.scale120(), |i| self.bars[i].panel.scale120);
+            self.floaters.push(Floater { id: c.id, output: name, kind: c.kind, x: c.x, y: c.y, size: c.size, panel, hover: None, drag: None, dirty: true });
         }
-        if placed {
+        if changed {
             self.critters.save();
+        }
+    }
+
+    /// The display named, if connected; else an error naming the ones there are
+    fn display_named(&self, name: &str) -> Result<String, String> {
+        let all = self.displays();
+        if all.iter().any(|d| d.0 == name) {
+            Ok(name.to_string())
+        } else {
+            Err(format!("error: no display {name} (there are {})", all.iter().map(|d| d.0.as_str()).collect::<Vec<_>>().join(", ")))
         }
     }
 
@@ -400,7 +537,7 @@ impl App {
         if open == self.centre.is_some() {
             return;
         }
-        let scale120 = self.bar.scale120;
+        let scale120 = self.scale120();
         let centre_w = self.theme.centre_w as u32;
         self.centre = open.then(|| {
             let mut p = Popup::new(Panel::new(
@@ -476,7 +613,7 @@ impl App {
                 let now = self.secs();
                 match self.cat.as_mut() {
                     Some(c) => c.roamer.wake(now),
-                    None if self.cat_docked => self.undock_cat(),
+                    None if self.cat_docked => self.undock_cat(None),
                     None => return "error: the cat isn't out (cat show, or [cat] enabled)".into(),
                 }
                 self.cat_update(now);
@@ -486,11 +623,42 @@ impl App {
             ["laptop-keyboard"] | ["laptop-keyboard", "toggle"] => return self.set_laptop_kb(None).map_or_else(|e| format!("error: {e}"), |_| "ok".into()),
             ["laptop-keyboard", "on"] => return self.set_laptop_kb(Some(false)).map_or_else(|e| format!("error: {e}"), |_| "ok".into()),
             ["laptop-keyboard", "off"] => return self.set_laptop_kb(Some(true)).map_or_else(|e| format!("error: {e}"), |_| "ok".into()),
-            ["critter", "add", kind] => {
+            ["critters", "list"] => {
+                let lines: Vec<String> = self
+                    .critters
+                    .list
+                    .iter()
+                    .map(|c| format!("{} {} {} {}", c.id, c.kind, if c.docked { "docked" } else { "floating" }, c.output.as_deref().unwrap_or("-")))
+                    .collect();
+                return lines.join("\n");
+            }
+            ["critter", "add", kind, on @ ..] if on.len() <= 1 => {
                 if !art::KINDS.contains(kind) {
                     return format!("error: kinds are {}", art::KINDS.join(", "));
                 }
-                self.critters.add(kind, -1.0, -1.0, critters::DEFAULT_SIZE);
+                let output = match on.first() {
+                    Some(name) => match self.display_named(name) {
+                        Ok(n) => Some(n),
+                        Err(e) => return e,
+                    },
+                    None => self.focused_display(),
+                };
+                self.critters.add(kind, -1.0, -1.0, critters::DEFAULT_SIZE, output);
+            }
+            ["critter", "move", id, name] => {
+                let name = match self.display_named(name) {
+                    Ok(n) => n,
+                    Err(e) => return e,
+                };
+                let size = self.displays().into_iter().find(|d| d.0 == name).map(|d| d.2);
+                let Some(c) = self.critters.get_mut(id) else { return format!("error: no critter {id} (critters list)") };
+                // kept where it is if that is on the new display too, else to its corner
+                if let Some((w, h)) = size
+                    && (c.x + c.size > w || c.y + c.size * art::ASPECT as f64 > h)
+                {
+                    (c.x, c.y) = (-1.0, -1.0);
+                }
+                c.output = Some(name);
             }
             _ => return format!("error: {}", ipc::HELP),
         }
@@ -517,7 +685,7 @@ impl App {
             }
             self.model.battery = battery;
             self.model.net = net;
-            self.bar_dirty = true;
+            self.bars_dirty();
         }
     }
 
@@ -531,7 +699,7 @@ impl App {
         let shown = self.laptop_kb.shown();
         if shown != self.model.laptop_kb {
             self.model.laptop_kb = shown;
-            self.bar_dirty = true;
+            self.bars_dirty();
         }
     }
 
@@ -558,7 +726,7 @@ impl App {
             self.model.paw = self.critters.paw;
             self.model.stroke = self.critters.stroke;
             self.model.wpm = self.critters.wpm;
-            self.bar_dirty = true;
+            self.bars_dirty();
         }
     }
 
@@ -567,7 +735,7 @@ impl App {
         if t != self.model.time || d != self.model.date {
             self.model.time = t;
             self.model.date = d;
-            self.bar_dirty = true;
+            self.bars_dirty();
         }
     }
 
@@ -627,9 +795,11 @@ impl App {
             }
         }
         if (t.thickness(), t.edge) != (old.thickness(), old.edge) {
-            self.bar.reshape(bar_anchor(t), bar_size(t), t.thickness() as i32);
-            self.bar_hover = None;
-            self.tooltip = None;
+            for b in &mut self.bars {
+                b.panel.reshape(bar_anchor(t), bar_size(t), t.thickness() as i32);
+                b.hover = None;
+                b.tooltip = None;
+            }
         }
         if t.icon_font != old.icon_font {
             self.art.icon_font = icon_font(t);
@@ -650,14 +820,17 @@ impl App {
             }
         }
         self.tick_clock();
-        self.bar_dirty = true;
+        self.bars_dirty();
         self.notif_dirty = true;
         self.floaters.iter_mut().for_each(|f| f.dirty = true);
         self.cat_check = true;
         self.frame_check = true;
-        self.frames.iter_mut().for_each(|f| f.dirty = true);
-        // new looks: the slots take them at once
-        self.ws_anim = wsanim::Anim::new(self.theme.ws.animate);
+        let animate = self.theme.ws.animate;
+        for b in &mut self.bars {
+            b.frames.iter_mut().for_each(|f| f.dirty = true);
+            // new looks: the slots take them at once
+            b.ws_anim = wsanim::Anim::new(animate);
+        }
         self.retarget_ws();
     }
 
@@ -678,10 +851,10 @@ impl App {
 
     pub fn scale_changed(&mut self, surface: &wl_surface::WlSurface, scale120: u32, _qh: &QueueHandle<Self>) {
         match self.which(surface) {
-            Some(Surf::Bar) if self.bar.scale120 != scale120 => {
-                self.bar.scale120 = scale120;
-                self.bar_dirty = true;
-                // the popups lay text out at the bar's scale
+            Some(Surf::Bar(i)) if self.bars[i].panel.scale120 != scale120 => {
+                self.bars[i].panel.scale120 = scale120;
+                self.bars[i].dirty = true;
+                // the popups lay text out at the first bar's scale
                 self.notif_dirty = true;
             }
             Some(w @ (Surf::Toasts | Surf::Centre)) => {
@@ -698,8 +871,8 @@ impl App {
                         c.dirty = true;
                     }
             }
-            Some(Surf::Tooltip) => {
-                if let Some(p) = self.tooltip.as_mut()
+            Some(Surf::Tooltip(i)) => {
+                if let Some(p) = self.bars[i].tooltip.as_mut()
                     && p.panel.scale120 != scale120 {
                         p.panel.scale120 = scale120;
                         p.dirty = true;
@@ -712,8 +885,8 @@ impl App {
                     f.dirty = true;
                 }
             }
-            Some(Surf::Frame(i)) => {
-                let f = &mut self.frames[i];
+            Some(Surf::Frame(i, j)) => {
+                let f = &mut self.bars[i].frames[j];
                 if f.panel.scale120 != scale120 {
                     f.panel.scale120 = scale120;
                     f.dirty = true;
@@ -726,30 +899,44 @@ impl App {
     pub fn set_workspaces(&mut self, ws: hypr::Workspaces) {
         if ws != self.model.ws {
             self.model.ws = ws;
+            for b in &mut self.bars {
+                b.ws_active = self.model.ws.active_on(&b.name);
+            }
             self.retarget_ws();
-            self.bar_dirty = true;
+            self.bars_dirty();
         }
     }
 
-    /// The slots shown, 1 up to the highest in use or always shown
+    /// The slots shown, 1 up to the highest in use or always shown; the same on every bar
     fn ws_last(&self) -> i32 {
         let ws = &self.model.ws;
-        ws.occupied.iter().copied().chain([ws.active]).max().unwrap_or(1).max(self.theme.ws.shown)
+        let shown = ws.per_monitor.iter().map(|(_, id)| *id);
+        ws.occupied.iter().copied().chain([ws.active]).chain(shown).max().unwrap_or(1).max(self.theme.ws.shown)
     }
 
-    /// Sends each slot towards its state's look; while any moves, a timer redraws the bar
+    fn ws_busy(&self, now: f64) -> bool {
+        self.bars.iter().any(|b| b.ws_anim.busy(now))
+    }
+
+    /// Sends each bar's slots towards their states' looks (each bar with its own display's
+    /// workspace active); while any moves, a timer redraws the bars
     fn retarget_ws(&mut self) {
         let now = self.secs();
-        for id in 1..=self.ws_last() {
-            let target = self.theme.ws.target(wsanim::state(&self.model.ws, id), id);
-            self.ws_anim.set(id, target, now);
+        let last = self.ws_last();
+        let mut ws = self.model.ws.clone();
+        for b in &mut self.bars {
+            ws.active = b.ws_active;
+            for id in 1..=last {
+                let target = self.theme.ws.target(wsanim::state(&ws, id), id);
+                b.ws_anim.set(id, target, now);
+            }
         }
-        if self.ws_timer.is_none() && self.ws_anim.busy(now) {
+        if self.ws_timer.is_none() && self.ws_busy(now) {
             self.ws_timer = self
                 .handle
                 .insert_source(Timer::from_duration(WS_FRAME), |_, _, app| {
-                    app.bar_dirty = true;
-                    if app.ws_anim.busy(app.secs()) {
+                    app.bars_dirty();
+                    if app.ws_busy(app.secs()) {
                         TimeoutAction::ToDuration(WS_FRAME)
                     } else {
                         // this last pass draws them settled
@@ -818,7 +1005,7 @@ impl App {
         if drew {
             // a resize rasterises every size it passes through; keep only the ones on screen
             let mut keep: Vec<u32> = self.floaters.iter().map(|f| (f.panel.w as f32 * f.panel.scale()).round() as u32).collect();
-            keep.push((self.theme.critter_w * self.bar.scale()).round() as u32);
+            keep.extend(self.bars.iter().map(|b| (self.theme.critter_w * b.panel.scale()).round() as u32));
             self.art.forget_sizes_except(&keep);
         }
         if let Some(p) = self.toasts.as_mut().filter(|p| p.dirty && p.panel.configured) {
@@ -839,50 +1026,61 @@ impl App {
             p.hits = popup::draw_centre(&mut ctx, w, h, &p.cards, dnd, self.centre_scroll, p.hover);
             p.panel.present(&self.g.shm);
         }
-        if self.bar_dirty && self.bar.configured {
-            self.bar_dirty = false;
-            let now = self.secs();
-            self.model.ws_slots = (1..=self.ws_last()).filter_map(|id| self.ws_anim.slot(id, now)).collect();
-            if self.model.ws_slots.len() != self.ws_last() as usize {
+        let (now, last) = (self.secs(), self.ws_last());
+        let focused = self.model.ws.active;
+        for i in 0..self.bars.len() {
+            let b = &mut self.bars[i];
+            if !(b.dirty && b.panel.configured) {
+                continue;
+            }
+            b.dirty = false;
+            // its own display's workspace, for this bar only
+            self.model.ws.active = b.ws_active;
+            self.model.ws_slots = (1..=last).filter_map(|id| b.ws_anim.slot(id, now)).collect();
+            if self.model.ws_slots.len() != last as usize {
                 self.model.ws_slots.clear(); // drawn still from the theme
             }
-            let s = self.bar.scale();
-            let len = if self.theme.vertical() { self.bar.h } else { self.bar.w } as f32;
-            let pm = self.bar.canvas();
+            let s = b.panel.scale();
+            let len = if self.theme.vertical() { b.panel.h } else { b.panel.w } as f32;
+            let pm = b.panel.canvas();
             let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
-            self.bar_hits = bar::draw(&mut ctx, len, &self.model, self.bar_hover);
-            self.bar.present(&self.g.shm);
-            self.place_tooltip();
+            b.hits = bar::draw(&mut ctx, len, &self.model, b.hover);
+            b.panel.present(&self.g.shm);
+            self.model.ws.active = focused;
+            self.place_tooltip(i);
         }
-        if let Some(p) = self.tooltip.as_mut().filter(|p| p.dirty && p.panel.configured) {
-            p.dirty = false;
-            let (s, w, h) = (p.panel.scale(), p.panel.w as f32, p.panel.h as f32);
-            let pm = p.panel.canvas();
-            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
-            bar::draw_tooltip(&mut ctx, w, h, &p.text);
-            p.panel.present(&self.g.shm);
+        for b in &mut self.bars {
+            if let Some(p) = b.tooltip.as_mut().filter(|p| p.dirty && p.panel.configured) {
+                p.dirty = false;
+                let (s, w, h) = (p.panel.scale(), p.panel.w as f32, p.panel.h as f32);
+                let pm = p.panel.canvas();
+                let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
+                bar::draw_tooltip(&mut ctx, w, h, &p.text);
+                p.panel.present(&self.g.shm);
+            }
         }
     }
 
     /// Shows the hover details of a vertical bar in a tooltip beside the item, or takes it away
-    fn place_tooltip(&mut self) {
+    fn place_tooltip(&mut self, i: usize) {
         let t = &self.theme;
+        let b = &self.bars[i];
         let want = t.vertical().then(|| {
-            let hover = self.bar_hover?;
+            let hover = b.hover?;
             let text = bar::detail(t, &self.model, Some(hover))?;
-            let (y0, y1) = self.bar_hits.span(hover)?;
+            let (y0, y1) = b.hits.span(hover)?;
             Some((text, (y0 + y1) / 2.0))
         });
         let Some(Some((text, mid))) = want else {
-            self.tooltip = None;
+            self.bars[i].tooltip = None;
             return;
         };
-        let s = self.bar.scale();
+        let s = b.panel.scale();
         let tw = (self.text.width(&text, t.text_size * s) / s).ceil() as u32;
         let (w, h) = (tw + 20, 28);
         let top = (mid - h as f32 / 2.0).max(0.0).round() as i32;
         let side = if t.edge == theme::Edge::Left { Anchor::LEFT } else { Anchor::RIGHT };
-        match self.tooltip.as_mut() {
+        match self.bars[i].tooltip.as_mut() {
             Some(p) => {
                 p.panel.layer.set_margin(top, 6, 0, 6);
                 p.panel.resize(w, h);
@@ -893,7 +1091,7 @@ impl App {
                 }
             }
             None => {
-                let panel = Panel::new(
+                let panel = Panel::new_on(
                     &self.g,
                     &self.qh,
                     panel::Spec {
@@ -905,8 +1103,9 @@ impl App {
                         margin: (top, 6, 0, 6),
                         keyboard: KeyboardInteractivity::None,
                     },
+                    Some(&self.bars[i].output),
                 );
-                self.tooltip = Some(Tooltip { panel, text, dirty: true });
+                self.bars[i].tooltip = Some(Tooltip { panel, text, dirty: true });
             }
         }
     }
@@ -919,6 +1118,18 @@ fn bar_anchor(t: &theme::Theme) -> Anchor {
         Edge::Bottom => Anchor::LEFT | Anchor::RIGHT | Anchor::BOTTOM,
         Edge::Left => Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT,
         Edge::Right => Anchor::TOP | Anchor::BOTTOM | Anchor::RIGHT,
+    }
+}
+
+fn bar_spec(t: &theme::Theme) -> Spec {
+    Spec {
+        namespace: "bongobar",
+        layer: Layer::Top,
+        anchor: bar_anchor(t),
+        size: bar_size(t),
+        exclusive: t.thickness() as i32,
+        margin: (0, 0, 0, 0),
+        keyboard: KeyboardInteractivity::None,
     }
 }
 
@@ -957,7 +1168,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
         time: clock::format(theme.time_format()),
         date: clock::format(&theme.date_format),
         // the live ones under Hyprland, else a sample: on 2, windows on 1, 2 and 4
-        ws: hypr::workspaces().unwrap_or(hypr::Workspaces { occupied: vec![1, 2, 4], active: 2 }),
+        ws: hypr::workspaces().unwrap_or(hypr::Workspaces { occupied: vec![1, 2, 4], active: 2, per_monitor: Vec::new() }),
         battery: sys::battery(),
         ssid: if matches!(net, sys::Net::Wifi(_)) { sys::ssid() } else { None },
         net,
@@ -1002,7 +1213,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
     // One switch, workspace 2 to 4, at five moments of its animation: one bar per row (one per
     // column on a side bar), from the bar's start to past the workspaces
     {
-        let (a, b) = (model.ws.clone(), hypr::Workspaces { occupied: model.ws.occupied.clone(), active: 4 });
+        let (a, b) = (model.ws.clone(), hypr::Workspaces { occupied: model.ws.occupied.clone(), active: 4, per_monitor: Vec::new() });
         let last = a.occupied.iter().copied().chain([a.active, 4]).max().unwrap_or(1).max(theme.ws.shown);
         let mut anim = wsanim::Anim::new(1.0);
         for (ws, at) in [(&a, 0.0), (&b, 10.0)] {
@@ -1142,21 +1353,6 @@ fn main() {
     };
     let font = theme::font_path(&theme.font).expect("no font found");
     let text = draw::Text::load(&font).expect("font");
-    let theme_animate = theme.ws.animate;
-
-    let bar = Panel::new(
-        &g,
-        &qh,
-        Spec {
-            namespace: "bongobar",
-            layer: Layer::Top,
-            anchor: bar_anchor(&theme),
-            size: bar_size(&theme),
-            exclusive: theme.thickness() as i32,
-            margin: (0, 0, 0, 0),
-            keyboard: KeyboardInteractivity::None,
-        },
-    );
 
     let mut event_loop: EventLoop<App> = EventLoop::try_new().expect("event loop");
     let handle = event_loop.handle();
@@ -1177,11 +1373,8 @@ fn main() {
         theme,
         critters: critters::Critters::load(),
         paw_timer: false,
-        bar,
-        bar_dirty: true,
-        bar_hits: bar::Hits::default(),
-        bar_hover: None,
-        tooltip: None,
+        // one per display, made as each is announced
+        bars: Vec::new(),
         model: bar::Model::default(),
         ws_dirty: true,
         hypr_buf: Vec::new(),
@@ -1200,16 +1393,13 @@ fn main() {
         cat: None,
         cat_hidden: false,
         cat_check: true,
-        frames: Vec::new(),
-        frame_made: None,
         frame_check: true,
-        bar_output: None,
+        cat_on: None,
         epoch: std::time::Instant::now(),
         cat_docked: cat_docked_saved(),
         cat_out_at: None,
         dock_timer: None,
         dock_tick: 0,
-        ws_anim: wsanim::Anim::new(theme_animate),
         ws_timer: None,
         exit: false,
     };
@@ -1362,14 +1552,7 @@ impl CompositorHandler for App {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, s: &wl_surface::WlSurface, o: &wl_output::WlOutput) {
-        // the frame goes where the bar is, once the bar is up
-        if self.bar.surface() == s && self.bar_output.as_ref() != Some(o) {
-            self.bar_output = Some(o.clone());
-            self.frame_made = None;
-            self.frame_check = true;
-        }
-    }
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
 
@@ -1377,24 +1560,46 @@ impl OutputHandler for App {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output
     }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, o: wl_output::WlOutput) {
+        self.make_bar(o);
+        // Hyprland names the new monitor's workspace too
+        self.ws_dirty = true;
         self.floaters_dirty = true;
         self.cat_check = true;
     }
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, o: wl_output::WlOutput) {
+        // its name may come late
+        if let Some(i) = self.bar_on(&o)
+            && let Some(name) = self.output.info(&o).and_then(|i| i.name)
+            && self.bars[i].name != name
+        {
+            self.bars[i].name = name;
+            self.ws_dirty = true;
+        }
         self.floaters_dirty = true;
         // the cat waits for its output's size, and keeps to it when it changes
         self.cat_check = true;
     }
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, o: wl_output::WlOutput) {
+        // its bar, tooltip and frame go with it; its critters move to another display meanwhile
+        self.bars.retain(|b| b.output != o);
+        self.floaters_dirty = true;
+        self.cat_check = true;
+    }
 }
 
 impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
-        if &self.bar.layer == layer {
-            self.exit = true;
-        } else if self.tooltip.as_ref().is_some_and(|p| &p.panel.layer == layer) {
-            self.tooltip = None;
+        if let Some(i) = self.bars.iter().position(|b| &b.panel.layer == layer) {
+            // its display went
+            self.bars.remove(i);
+        } else if let Some(b) = self.bars.iter_mut().find(|b| b.tooltip.as_ref().is_some_and(|p| &p.panel.layer == layer)) {
+            b.tooltip = None;
+        } else if let Some(b) = self.bars.iter_mut().find(|b| b.frames.iter().any(|f| &f.panel.layer == layer)) {
+            // made again while its bar is there
+            b.frames.clear();
+            b.frame_made = None;
+            self.frame_check = true;
         } else if self.cat.as_ref().is_some_and(|c| &c.panel.layer == layer) {
             if let Some(t) = self.cat.take().and_then(|c| c.timer) {
                 self.handle.remove(t);
@@ -1403,26 +1608,36 @@ impl LayerShellHandler for App {
             self.centre = None;
         } else if self.toasts.as_ref().is_some_and(|p| &p.panel.layer == layer) {
             self.toasts = None;
-        } else if self.frames.iter().any(|f| &f.panel.layer == layer) {
-            // its output went: made again where the bar is next
-            self.frames.clear();
-            self.frame_made = None;
         } else {
             self.floaters.retain(|f| &f.panel.layer != layer);
         }
     }
 
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, cfg: LayerSurfaceConfigure, _: u32) {
-        if &self.bar.layer == layer {
-            if cfg.new_size.0 > 0 {
-                self.bar.w = cfg.new_size.0;
+        for b in &mut self.bars {
+            if &b.panel.layer == layer {
+                if cfg.new_size.0 > 0 {
+                    b.panel.w = cfg.new_size.0;
+                }
+                if cfg.new_size.1 > 0 {
+                    b.panel.h = cfg.new_size.1;
+                }
+                b.panel.configured = true;
+                b.dirty = true;
+                return;
             }
-            if cfg.new_size.1 > 0 {
-                self.bar.h = cfg.new_size.1;
+            if let Some(p) = b.tooltip.as_mut().filter(|p| &p.panel.layer == layer) {
+                (p.panel.w, p.panel.h) = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
+                p.panel.configured = true;
+                p.dirty = true;
+                return;
             }
-            self.bar.configured = true;
-            self.bar_dirty = true;
-            return;
+            if let Some(f) = b.frames.iter_mut().find(|f| &f.panel.layer == layer) {
+                (f.panel.w, f.panel.h) = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
+                f.panel.configured = true;
+                f.dirty = true;
+                return;
+            }
         }
         if let Some(c) = self.cat.as_mut().filter(|c| &c.panel.layer == layer) {
             if cfg.new_size.0 > 0 {
@@ -1433,12 +1648,6 @@ impl LayerShellHandler for App {
             }
             c.panel.configured = true;
             c.dirty = true;
-            return;
-        }
-        if let Some(p) = self.tooltip.as_mut().filter(|p| &p.panel.layer == layer) {
-            (p.panel.w, p.panel.h) = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
-            p.panel.configured = true;
-            p.dirty = true;
             return;
         }
         for p in [self.toasts.as_mut(), self.centre.as_mut()].into_iter().flatten() {
@@ -1452,12 +1661,6 @@ impl LayerShellHandler for App {
                 p.panel.configured = true;
                 p.dirty = true;
             }
-        }
-        if let Some(f) = self.frames.iter_mut().find(|f| &f.panel.layer == layer) {
-            (f.panel.w, f.panel.h) = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
-            f.panel.configured = true;
-            f.dirty = true;
-            return;
         }
         if let Some(f) = self.floaters.iter_mut().find(|f| &f.panel.layer == layer) {
             if cfg.new_size.0 > 0 {
@@ -1503,25 +1706,25 @@ impl PointerHandler for App {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for ev in events {
             match self.which(&ev.surface) {
-                Some(Surf::Bar) => self.bar_pointer(ev),
+                Some(Surf::Bar(i)) => self.bar_pointer(i, ev),
                 Some(w @ (Surf::Toasts | Surf::Centre)) => self.popup_pointer(w, ev),
                 Some(Surf::Floater(i)) => self.floater_pointer(i, ev),
                 Some(Surf::Cat) => self.cat_pointer_event(ev),
-                Some(Surf::Tooltip | Surf::Frame(_)) | None => {}
+                Some(Surf::Tooltip(_) | Surf::Frame(..)) | None => {}
             }
         }
     }
 }
 
 impl App {
-    fn bar_pointer(&mut self, ev: &PointerEvent) {
+    fn bar_pointer(&mut self, i: usize, ev: &PointerEvent) {
         let hover = match ev.kind {
             PointerEventKind::Leave { .. } => None,
-            _ => self.bar_hits.at(if self.theme.vertical() { ev.position.1 } else { ev.position.0 } as f32),
+            _ => self.bars[i].hits.at(if self.theme.vertical() { ev.position.1 } else { ev.position.0 } as f32),
         };
-        if hover != self.bar_hover {
-            self.bar_hover = hover;
-            self.bar_dirty = true;
+        if hover != self.bars[i].hover {
+            self.bars[i].hover = hover;
+            self.bars[i].dirty = true;
             if hover == Some(bar::Hit::Wifi) && self.model.ssid.is_none() && matches!(self.model.net, sys::Net::Wifi(_)) {
                 self.model.ssid = sys::ssid();
             }
@@ -1535,7 +1738,7 @@ impl App {
                     self.sync_critters();
                 }
                 Some(bar::Hit::Notifs) => self.open_centre(self.centre.is_none()),
-                Some(bar::Hit::Pet) => self.undock_cat(),
+                Some(bar::Hit::Pet) => self.undock_cat(Some(i)),
                 Some(bar::Hit::LaptopKb) => {
                     if let Err(e) = self.set_laptop_kb(None) {
                         eprintln!("bongobar: laptop keyboard: {e}");
@@ -1642,7 +1845,8 @@ impl App {
             Some(float::FHit::Add) => {
                 let kind = self.critters.next_kind();
                 let nx = (x - size * 0.8).max(0.0);
-                self.critters.add(kind, nx, y, size);
+                let on = self.critters.list.iter().find(|c| c.id == id).and_then(|c| c.output.clone());
+                self.critters.add(kind, nx, y, size, on);
             }
             Some(float::FHit::Dock) => {
                 if let Some(c) = self.critters.get_mut(&id) {
@@ -1698,9 +1902,11 @@ impl App {
         self.epoch.elapsed().as_secs_f64()
     }
 
-    /// The output the cat lives on (the first): its global logical top-left and its size
+    /// The output the cat lives on (the one it was let out on, else the first): its global
+    /// logical top-left and its size
     fn cat_output(&self) -> Option<CatOutput> {
-        let o = self.output.outputs().next()?;
+        let named = |o: &wl_output::WlOutput| self.cat_on.is_some() && self.output.info(o).and_then(|i| i.name) == self.cat_on;
+        let o = self.output.outputs().find(named).or_else(|| self.output.outputs().next())?;
         let info = self.output.info(&o)?;
         let (x, y) = info.logical_position?;
         let (w, h) = info.logical_size?;
@@ -1723,7 +1929,7 @@ impl App {
         let docked = self.theme.cat_enabled && self.cat_docked;
         if docked != self.model.cat.is_some() {
             self.model.cat = docked.then_some(0);
-            self.bar_dirty = true;
+            self.bars_dirty();
         }
         match (docked, self.dock_timer.is_some()) {
             (true, false) => {
@@ -1734,7 +1940,7 @@ impl App {
                         const SEQ: [usize; 8] = [0, 1, 2, 3, 4, 3, 2, 1];
                         app.dock_tick += 1;
                         app.model.cat = Some(SEQ[app.dock_tick % SEQ.len()]);
-                        app.bar_dirty = true;
+                        app.bars_dirty();
                         TimeoutAction::ToDuration(DOCK_BREATH)
                     })
                     .ok();
@@ -1755,6 +1961,12 @@ impl App {
         let Some((out, origin, size)) = self.cat_output() else { return };
         let area = self.cat_area(size);
         let cfg = self.theme.cat;
+        // let out on another display than its surface's: made again there
+        if self.cat.as_ref().is_some_and(|c| c.output != out)
+            && let Some(t) = self.cat.take().and_then(|c| c.timer)
+        {
+            self.handle.remove(t);
+        }
         if let Some(c) = self.cat.as_mut() {
             c.roamer.area = area;
             c.origin = origin;
@@ -1791,8 +2003,8 @@ impl App {
             },
             Some(&out),
         );
-        panel.scale120 = self.bar.scale120;
-        self.cat = Some(CatSurf { roamer, panel, sprites: None, timer: None, last: now, at, shown: None, region: None, dirty: true, origin, rub: (0.0, 0.0, None), seen: None });
+        panel.scale120 = self.bar_on(&out).map_or_else(|| self.scale120(), |i| self.bars[i].panel.scale120);
+        self.cat = Some(CatSurf { output: out, roamer, panel, sprites: None, timer: None, last: now, at, shown: None, region: None, dirty: true, origin, rub: (0.0, 0.0, None), seen: None });
         self.cat_update(now);
         self.cat_schedule(0.0);
     }
@@ -1969,8 +2181,10 @@ impl App {
         if self.cat_docked {
             return;
         }
-        let len = if self.theme.vertical() { self.bar.h } else { self.bar.w } as f32;
-        let along = self.bar_hits.span(bar::Hit::Cat).map(|(_, b)| b + 30.0).unwrap_or(len - self.theme.padding - 60.0);
+        // the bar on its own display
+        let b = self.cat_output().and_then(|(o, _, _)| self.bar_on(&o)).map(|i| &self.bars[i]);
+        let len = b.map_or(0, |b| if self.theme.vertical() { b.panel.h } else { b.panel.w }) as f32;
+        let along = b.and_then(|b| b.hits.span(bar::Hit::Cat)).map(|(_, b)| b + 30.0).unwrap_or(len - self.theme.padding - 60.0);
         let spot = self.cat_at_bar(along);
         let now = self.secs();
         match (self.cat.as_mut(), spot) {
@@ -1988,12 +2202,19 @@ impl App {
         }
     }
 
-    /// Lets the cat out of the bar: it jumps out where it slept and comes for the pointer
-    fn undock_cat(&mut self) {
+    /// Lets the cat out of a bar (None: the focused display's): it jumps out where it slept, on
+    /// that bar's display, and comes for the pointer
+    fn undock_cat(&mut self, bar: Option<usize>) {
         if !self.cat_docked {
             return;
         }
-        let along = self.bar_hits.span(bar::Hit::Pet).map(|(a, b)| (a + b) / 2.0);
+        let bar = bar.or_else(|| {
+            let f = self.focused_display();
+            self.bars.iter().position(|b| Some(&b.name) == f.as_ref())
+        });
+        let Some(b) = bar.and_then(|i| self.bars.get(i)) else { return };
+        self.cat_on = Some(b.name.clone());
+        let along = b.hits.span(bar::Hit::Pet).map(|(a, b)| (a + b) / 2.0);
         self.cat_out_at = along.and_then(|a| self.cat_at_bar(a));
         self.cat_docked = false;
         self.cat_hidden = false;
@@ -2005,46 +2226,50 @@ impl App {
 // ---- the frame ----------------------------------------------------------------------------------
 
 impl App {
-    /// Makes the frame's surfaces for the current settings, or drops them
+    /// Makes each bar's frame for the current settings, or drops them
     fn reconcile_frame(&mut self) {
         let t = &self.theme;
-        let want = (t.frame && self.bar_output.is_some()).then(|| (t.edge, t.frame_width, t.frame_radius.ceil() as u32));
-        if want == self.frame_made {
-            return;
-        }
-        // dropped first: the new ones must come after the bar, the sides before the far edge
-        self.frames.clear();
-        self.frame_made = want;
-        let Some((bar_edge, width, _)) = want else { return };
-        for (edge, corners) in frame::edges(bar_edge) {
-            let across = frame::across(width, self.theme.frame_radius, corners);
-            let panel = Panel::new_on(
-                &self.g,
-                &self.qh,
-                Spec {
-                    namespace: "bongobar-frame",
-                    layer: Layer::Top,
-                    anchor: frame::anchor(edge),
-                    size: frame::size(edge, across),
-                    exclusive: width as i32,
-                    margin: (0, 0, 0, 0),
-                    keyboard: KeyboardInteractivity::None,
-                },
-                self.bar_output.as_ref(),
-            );
-            // clicks go through to whatever is under it
-            panel.set_input(&self.g, (0, 0, 0, 0));
-            self.frames.push(FrameSurf { panel, edge, corners, dirty: true });
+        let want = t.frame.then(|| (t.edge, t.frame_width, t.frame_radius.ceil() as u32));
+        for b in &mut self.bars {
+            if want == b.frame_made {
+                continue;
+            }
+            // dropped first: the new ones must come after the bar, the sides before the far edge
+            b.frames.clear();
+            b.frame_made = want;
+            let Some((bar_edge, width, _)) = want else { continue };
+            for (edge, corners) in frame::edges(bar_edge) {
+                let across = frame::across(width, t.frame_radius, corners);
+                let panel = Panel::new_on(
+                    &self.g,
+                    &self.qh,
+                    Spec {
+                        namespace: "bongobar-frame",
+                        layer: Layer::Top,
+                        anchor: frame::anchor(edge),
+                        size: frame::size(edge, across),
+                        exclusive: width as i32,
+                        margin: (0, 0, 0, 0),
+                        keyboard: KeyboardInteractivity::None,
+                    },
+                    Some(&b.output),
+                );
+                // clicks go through to whatever is under it
+                panel.set_input(&self.g, (0, 0, 0, 0));
+                b.frames.push(FrameSurf { panel, edge, corners, dirty: true });
+            }
         }
     }
 
     fn draw_frames(&mut self) {
         let t = &self.theme;
-        for f in self.frames.iter_mut().filter(|f| f.dirty && f.panel.configured) {
-            f.dirty = false;
-            let (w, h) = (f.panel.w as f32, f.panel.h as f32);
-            frame::draw(f.panel.canvas(), f.edge, f.corners, (w, h), t.frame_width as f32, t.frame_radius, t.bg);
-            f.panel.present(&self.g.shm);
+        for b in &mut self.bars {
+            for f in b.frames.iter_mut().filter(|f| f.dirty && f.panel.configured) {
+                f.dirty = false;
+                let (w, h) = (f.panel.w as f32, f.panel.h as f32);
+                frame::draw(f.panel.canvas(), f.edge, f.corners, (w, h), t.frame_width as f32, t.frame_radius, t.bg);
+                f.panel.present(&self.g.shm);
+            }
         }
     }
 }

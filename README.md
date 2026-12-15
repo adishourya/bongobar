@@ -4,9 +4,11 @@ A Wayland bar, drawn on the CPU into shared-memory buffers: no GL, so it never l
 GPU driver. Rust, one event loop, pure-Rust dependencies.
 
 It runs on Hyprland and on other compositors with layer-shell, such as labwc, sway and river.
+There is a bar on every display, made and dropped as displays come and go.
 - **Workspaces.** Under Hyprland they come from its own sockets. Elsewhere they come over the
   standard ext-workspace-v1 protocol, which labwc offers since 0.8.3. That protocol doesn't say
-  which workspaces have windows, so the strip shows only which one is active.
+  which workspaces have windows, so the strip shows only which one is active. Under Hyprland
+  each bar highlights the workspace shown on its own display; elsewhere, the active one.
 - **The roaming cat.** Under Hyprland it can find the pointer anywhere on the screen. Other
   compositors don't tell programs where the pointer is, so there it only plays with the pointer
   while the pointer is on it.
@@ -53,13 +55,18 @@ it goes to sleep in the bar, as above.
   keyboard goes between them; it sits behind the traced bongo cat, under its lower edge.)
   - Click the cat in the bar to set them floating.
   - Drag to move; drag the corner to resize. Hover for add / dock / remove.
+  - Each floats on its own display and stays there. `ipc critter add <kind> [display]` puts a
+    new one on the display named (a connector, such as `HDMI-A-1`), else on the focused one; the
+    add button puts it beside the one clicked. `ipc critter move <id> <display>` sends one
+    elsewhere (`ipc critters list` shows the ids). While its display is unplugged it waits on the
+    focused one, and goes back when the display returns.
   - Saved in `~/.local/state/bongobar/critters.json` (Caelestia's bongo.json v2 shape).
 
 - **The cat:** an orange tabby that lives over your windows (under fullscreen ones). It naps, wakes
   to run after the pointer (or off somewhere), bats at the pointer once it catches up, and is
   petted when you rub the pointer over it; click it to wake it. Right-click it and it runs to the
-  bar and sleeps there, after the critters; click it in the bar to let it out (saved across
-  restarts). Clicks around it reach the window
+  bar and sleeps there, after the critters; click it in any display's bar to let it out there
+  (saved across restarts). Clicks around it reach the window
   under it. While it sleeps nothing polls; awake, it asks Hyprland where the pointer is
   (elsewhere it goes by where the pointer last was on it). `[cat]`
   in the config; its frames are `assets/roamer/`, cut from a sprite sheet by
@@ -69,8 +76,9 @@ it goes to sleep in the bar, as above.
 bongobar                     run it (one at a time)
 bongobar ipc panel [open|close]
 bongobar ipc dnd | clear
-bongobar ipc critters [dock|float|toggle]
-bongobar ipc critter add <kind>
+bongobar ipc critters [dock|float|toggle|list]
+bongobar ipc critter add <kind> [display]
+bongobar ipc critter move <id> <display>
 bongobar ipc cat [show|hide|toggle|wake|dock]
 bongobar --snapshot out.png [clock|wifi|battery|notifs|cat|<workspace>]
                              draw the bar and the popups to PNGs, without Wayland

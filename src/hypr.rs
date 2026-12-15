@@ -99,11 +99,30 @@ struct ActiveJson {
     id: i32,
 }
 
+#[derive(Deserialize)]
+struct MonitorJson {
+    name: String,
+    #[serde(rename = "activeWorkspace")]
+    active: ActiveJson,
+    #[serde(default)]
+    focused: bool,
+}
+
 #[derive(Default, Clone, PartialEq, Debug)]
 pub struct Workspaces {
     /// Workspace ids that exist and hold windows
     pub occupied: Vec<i32>,
+    /// The focused monitor's workspace
     pub active: i32,
+    /// Each monitor's shown workspace, by connector name (HDMI-A-1); empty away from Hyprland
+    pub per_monitor: Vec<(String, i32)>,
+}
+
+impl Workspaces {
+    /// The workspace shown on the monitor `name`, else the focused one
+    pub fn active_on(&self, name: &str) -> i32 {
+        self.per_monitor.iter().find(|(n, _)| n == name).map_or(self.active, |(_, id)| *id)
+    }
 }
 
 pub fn workspaces() -> Option<Workspaces> {
@@ -111,7 +130,17 @@ pub fn workspaces() -> Option<Workspaces> {
     let active: ActiveJson = serde_json::from_str(&request("j/activeworkspace").ok()?).ok()?;
     let mut occupied: Vec<i32> = list.iter().filter(|w| w.id > 0 && w.windows > 0).map(|w| w.id).collect();
     occupied.sort_unstable();
-    Some(Workspaces { occupied, active: active.id })
+    let per_monitor = monitors().unwrap_or_default().into_iter().map(|m| (m.name, m.active.id)).collect();
+    Some(Workspaces { occupied, active: active.id, per_monitor })
+}
+
+fn monitors() -> Option<Vec<MonitorJson>> {
+    serde_json::from_str(&request("j/monitors").ok()?).ok()
+}
+
+/// The focused monitor's connector name
+pub fn focused_monitor() -> Option<String> {
+    monitors()?.into_iter().find(|m| m.focused).map(|m| m.name)
 }
 
 /// Switches workspace. Hyprland 0.57 takes Lua dispatchers here, as binds.lua uses them.

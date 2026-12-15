@@ -50,7 +50,7 @@ impl ExtWs {
 
     pub fn workspaces(&self) -> Workspaces {
         let active = self.ids().iter().find(|(_, e)| e.active).map_or(0, |(id, _)| *id);
-        Workspaces { occupied: Vec::new(), active }
+        Workspaces { occupied: Vec::new(), active, per_monitor: Vec::new() }
     }
 
     pub fn focus(&self, id: i32) {
