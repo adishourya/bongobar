@@ -1,19 +1,17 @@
-//! The critters: which ones there are, which sit in the bar and which float, and where; and the
-//! paw they are hitting the desk with. Saved in ~/.local/state/bongobar/critters.json in the same
-//! shape as Caelestia's bongo.json (v2), which it is imported from the first time.
+//! The critters: the tabbies there are, which sit in the bar and which float, where and on which
+//! display. Saved in ~/.local/state/bongobar/critters.json in the same shape as Caelestia's
+//! bongo.json (v2), which it is imported from the first time. Each has a `kind`, from when there
+//! were several; every one is a tabby now.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::art::{Paw, KINDS};
-
-pub const DEFAULT_SIZE: f64 = 120.0;
+/// The one kind there is now, written for every critter
+pub const KIND: &str = "tabby";
+pub const DEFAULT_SIZE: f64 = 160.0;
 pub const MIN_SIZE: f64 = 60.0;
 pub const MAX_SIZE: f64 = 420.0;
-/// How long a paw stays down after a key press
-pub const PAW_DOWN: Duration = Duration::from_millis(120);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Companion {
@@ -37,11 +35,6 @@ struct Store {
 
 pub struct Critters {
     pub list: Vec<Companion>,
-    pub paw: Paw,
-    /// Counts key presses, for which keys light
-    pub stroke: u32,
-    flip: bool,
-    pub paw_until: Instant,
     pub wpm: u32,
     next_id: u64,
 }
@@ -65,9 +58,12 @@ impl Critters {
     pub fn load() -> Self {
         let list = read_store(&store_path())
             .or_else(|| read_store(&state_dir().join("caelestia/bongo.json")).filter(|l| !l.is_empty()))
-            .unwrap_or_else(|| vec![Companion { id: "c1".into(), kind: "bongo".into(), x: -1.0, y: -1.0, size: DEFAULT_SIZE, docked: true, output: None }]);
+            .unwrap_or_else(|| vec![Companion { id: "c1".into(), kind: KIND.into(), x: -1.0, y: -1.0, size: DEFAULT_SIZE, docked: true, output: None }]);
         let next_id = list.len() as u64 + 1;
-        Critters { list, paw: Paw::Rest, stroke: 0, flip: false, paw_until: Instant::now(), wpm: 0, next_id }
+        let mut c = Critters { list, wpm: 0, next_id };
+        // the bongo cat and friends of old are tabbies now
+        c.list.iter_mut().for_each(|x| x.kind = KIND.into());
+        c
     }
 
     pub fn save(&self) {
@@ -84,23 +80,6 @@ impl Critters {
         }
     }
 
-    /// A key went down: the other paw hits the desk.
-    pub fn press(&mut self) {
-        self.flip = !self.flip;
-        self.stroke = self.stroke.wrapping_add(1);
-        self.paw = if self.flip { Paw::Left } else { Paw::Right };
-        self.paw_until = Instant::now() + PAW_DOWN;
-    }
-
-    /// Back to rest once the paw has been down long enough; true if it changed.
-    pub fn settle(&mut self, now: Instant) -> bool {
-        if self.paw != Paw::Rest && now >= self.paw_until {
-            self.paw = Paw::Rest;
-            return true;
-        }
-        false
-    }
-
     pub fn docked(&self) -> impl Iterator<Item = &Companion> {
         self.list.iter().filter(|c| c.docked)
     }
@@ -113,10 +92,8 @@ impl Critters {
         self.list.iter_mut().find(|c| c.id == id)
     }
 
-    /// A new floating critter of `kind` on `output`, placed near (x, y) or left for the caller
-    /// to place.
-    pub fn add(&mut self, kind: &str, x: f64, y: f64, size: f64, output: Option<String>) -> String {
-        let kind = KINDS.iter().find(|k| **k == kind).copied().unwrap_or("cat");
+    /// A new floating tabby on `output`, placed near (x, y) or left for the caller to place.
+    pub fn add(&mut self, x: f64, y: f64, size: f64, output: Option<String>) -> String {
         let mut id;
         loop {
             id = format!("c{}", self.next_id);
@@ -125,7 +102,7 @@ impl Critters {
                 break;
             }
         }
-        self.list.push(Companion { id: id.clone(), kind: kind.into(), x, y, size: size.clamp(MIN_SIZE, MAX_SIZE), docked: false, output });
+        self.list.push(Companion { id: id.clone(), kind: KIND.into(), x, y, size: size.clamp(MIN_SIZE, MAX_SIZE), docked: false, output });
         id
     }
 
@@ -140,18 +117,13 @@ impl Critters {
             c.docked = any_floating;
         }
     }
-
-    /// The next kind after the ones already out, for the add button
-    pub fn next_kind(&self) -> &'static str {
-        KINDS.iter().copied().find(|k| !self.list.iter().any(|c| c.kind == *k)).unwrap_or("cat")
-    }
 }
 
 /// Sends a critter to another display (logical size `size`, if known): it keeps its place if
 /// that is on the new display too, else goes to its corner
 pub fn rehome(c: &mut Companion, output: &str, size: Option<(f64, f64)>) {
     if let Some((w, h)) = size
-        && (c.x + c.size > w || c.y + c.size * crate::art::ASPECT as f64 > h)
+        && (c.x + c.size > w || c.y + c.size * crate::tabby::ASPECT as f64 > h)
     {
         (c.x, c.y) = (-1.0, -1.0);
     }
@@ -172,22 +144,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn paws_alternate_and_settle() {
-        let mut c = Critters { list: vec![], paw: Paw::Rest, stroke: 0, flip: false, paw_until: Instant::now(), wpm: 0, next_id: 1 };
-        c.press();
-        let first = c.paw;
-        c.press();
-        assert_ne!(first, c.paw);
-        assert!(!c.settle(Instant::now()));
-        assert!(c.settle(Instant::now() + PAW_DOWN));
-        assert_eq!(c.paw, Paw::Rest);
-    }
-
-    #[test]
     fn toggle_and_ids() {
-        let mut c = Critters { list: vec![], paw: Paw::Rest, stroke: 0, flip: false, paw_until: Instant::now(), wpm: 0, next_id: 1 };
-        let a = c.add("frog", 0.0, 0.0, 10.0, None);
-        let b = c.add("frog", 0.0, 0.0, 999.0, Some("DP-1".into()));
+        let mut c = Critters { list: vec![], wpm: 0, next_id: 1 };
+        let a = c.add(0.0, 0.0, 10.0, None);
+        let b = c.add(0.0, 0.0, 999.0, Some("DP-1".into()));
         assert_ne!(a, b);
         assert_eq!(c.list[0].size, MIN_SIZE);
         assert_eq!(c.list[1].size, MAX_SIZE);

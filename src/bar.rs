@@ -23,18 +23,17 @@ pub struct Model {
     pub ssid: Option<String>,
     pub notif_count: usize,
     pub dnd: bool,
-    /// Kinds of the critters sitting in the bar, in order
-    pub docked: Vec<String>,
+    /// How many tabbies sit in the bar
+    pub docked: usize,
     /// The displays the floating critters are on (one entry each), by connector name
     pub floating_on: Vec<String>,
     /// The display of the bar being drawn
     pub here: String,
+    /// What the docked tabbies show (in the bar being drawn: it may be petted there)
+    pub tabby: Option<crate::tabby::Frame>,
+    /// The paw on a key, for the pacman workspace icon
     pub paw: crate::art::Paw,
-    /// Counts key presses, for which keys light
-    pub stroke: u32,
     pub wpm: u32,
-    /// The roaming cat asleep in the bar, and its frame; None while it's out
-    pub cat: Option<usize>,
     /// Each workspace slot as it is now (index: id - 1), while animating; a slot missing here is
     /// drawn still, in its state's look
     pub ws_slots: Vec<crate::wsanim::Slot>,
@@ -60,8 +59,6 @@ pub enum Hit {
     Wifi,
     Battery,
     Notifs,
-    /// The roaming cat, asleep in the bar
-    Pet,
     /// The laptop keyboard switch
     LaptopKb,
 }
@@ -188,17 +185,9 @@ impl Ctx<'_> {
     }
 }
 
-/// The items of each section: the layout's, with the docked cat after the critters (or, with no
-/// critters in the layout, at the end of the right section)
-fn sections(t: &Theme, m: &Model) -> [(Vec<Module>, Side); 3] {
-    let mut out = [(t.left.clone(), Side::Left), (t.centre.clone(), Side::Centre), (t.right.clone(), Side::Right)];
-    if m.cat.is_some() {
-        match out.iter_mut().find_map(|(mods, _)| mods.iter().position(|md| *md == Module::Critters).map(|i| (mods, i))) {
-            Some((mods, i)) => mods.insert(i + 1, Module::DockedCat),
-            None => out[2].0.push(Module::DockedCat),
-        }
-    }
-    out
+/// The items of each section, as the layout has them
+fn sections(t: &Theme, _: &Model) -> [(Vec<Module>, Side); 3] {
+    [(t.left.clone(), Side::Left), (t.centre.clone(), Side::Centre), (t.right.clone(), Side::Right)]
 }
 
 /// Draws the bar; `len` is its length (its width, or its height when vertical)
@@ -243,7 +232,6 @@ pub fn draw(c: &mut Ctx, len: f32, m: &Model, hover: Option<Hit>) -> Hits {
             Some(Hit::Battery) => Module::Battery,
             Some(Hit::Cat) => Module::Critters,
             Some(Hit::Notifs) => Module::Notifications,
-            Some(Hit::Pet) => Module::DockedCat,
             Some(Hit::LaptopKb) => Module::LaptopKeyboard,
             _ => return hits,
         };
@@ -279,7 +267,6 @@ fn item(c: &mut Ctx, md: Module, m: &Model, hover: Option<Hit>, x: f32, hits: &m
         Module::Wifi => wifi_item(c, m, hover, x, hits),
         Module::Battery => battery_item(c, m, hover, x, hits),
         Module::Notifications => notifications(c, m, hover, x, hits),
-        Module::DockedCat => docked_cat(c, m, hover, x, hits),
         Module::LaptopKeyboard => laptop_kb_item(c, m, hover, x, hits),
     }
 }
@@ -304,18 +291,17 @@ pub fn detail(t: &Theme, m: &Model, hover: Option<Hit>) -> Option<String> {
             if t.bat_percent { state.to_string() } else { format!("{state} · {}%", b.percent) }
         }),
         Some(Hit::Cat) => Some(
-            if !m.docked.is_empty() {
-                "Click to set them floating here"
+            if m.docked > 0 {
+                "Click to set it floating here"
             } else if m.floating_on.contains(&m.here) {
-                "Click to dock the critters"
+                "Click to dock it"
             } else if !m.floating_on.is_empty() {
-                "Click to bring the critters here"
+                "Click to bring it here"
             } else {
-                "Click for a bongo cat here"
+                "Click for a tabby here"
             }
             .to_string(),
         ),
-        Some(Hit::Pet) => Some("Asleep · click to let it out".to_string()),
         Some(Hit::LaptopKb) => m.laptop_kb.map(|off| {
             if off { "Laptop keyboard off · click to turn it on" } else { "Laptop keyboard on · click to turn it off" }.to_string()
         }),
@@ -433,28 +419,35 @@ fn laptop_kb_icon(c: &mut Ctx, cx: f32, cy: f32, off: bool) {
     }
 }
 
-/// The critters sitting in the bar, then the typing speed
+/// A docked tabby's width (logical): as set, but within the bar's thickness
+pub fn tabby_size(t: &Theme) -> f32 {
+    if t.vertical() { t.critter_w.min(t.width as f32 - 6.0) } else { t.critter_w.min((t.height as f32 - 2.0) / crate::tabby::ASPECT) }
+}
+
+/// One docked tabby, `size` wide with its canvas's top-left at (x, y), logical
+fn tabby(c: &mut Ctx, m: &Model, size: f32, x: f32, y: f32) {
+    if c.dry {
+        return;
+    }
+    let s = c.s;
+    let frame = m.tabby.unwrap_or((crate::tabby::Row::Sleep, 0));
+    c.art.tabby((size * s).round() as u32).draw(c.pm, frame, (x * s).round() as i32, (y * s).round() as i32);
+}
+
+/// The tabbies sitting in the bar, then the typing speed
 fn critters(c: &mut Ctx, m: &Model, hover: Option<Hit>, x: f32, hits: &mut Hits) -> f32 {
     let t = c.theme;
     let h = t.height as f32;
     let ts = t.text_size;
     let wpm = if t.show_wpm { format!("{} wpm", m.wpm) } else { String::new() };
     let ww = if wpm.is_empty() { -4.0 } else { c.text_w(&wpm, ts - 1.0) };
-    let size = t.critter_w;
-    let cw = m.docked.len() as f32 * (size + 2.0) + ww + 18.0;
+    let size = tabby_size(t);
+    let cw = m.docked as f32 * (size + 2.0) + ww + 18.0;
     hover_pill(c, hover == Some(Hit::Cat), x, cw);
     let mut cx = x + 8.0;
-    if !c.dry {
-        let s = c.s;
-        let pw = (size * s).round() as u32;
-        let ph = size * crate::art::ASPECT;
-        for kind in &m.docked {
-            let pose = crate::art::Pose { paw: m.paw, stroke: m.stroke };
-            crate::art::draw_critter(c.pm, c.art, t, kind, pose, (cx * s).round() as i32, ((h - ph) / 2.0 * s).round() as i32, pw);
-            cx += size + 2.0;
-        }
-    } else {
-        cx += m.docked.len() as f32 * (size + 2.0);
+    for _ in 0..m.docked {
+        tabby(c, m, size, cx, (h - size * crate::tabby::ASPECT) / 2.0);
+        cx += size + 2.0;
     }
     if !wpm.is_empty() {
         let col = if m.wpm > 0 { t.fg_dim } else { t.fg_faint };
@@ -464,40 +457,6 @@ fn critters(c: &mut Ctx, m: &Model, hover: Option<Hit>, x: f32, hits: &mut Hits)
     cw
 }
 
-/// The roaming cat asleep in the bar, as tall as the bar allows
-fn docked_cat(c: &mut Ctx, m: &Model, hover: Option<Hit>, x: f32, hits: &mut Hits) -> f32 {
-    let Some(frame) = m.cat else { return 0.0 };
-    let h = c.theme.height as f32;
-    let (bx0, by0, bx1, by1) = crate::roamer::SLEEP_BOX;
-    let k = (h - 10.0) / (by1 - by0);
-    let w = (bx1 - bx0) * k + 12.0;
-    hover_pill(c, hover == Some(Hit::Pet), x, w);
-    sleeping_cat(c, frame, k, x + 6.0 - bx0 * k, (h - (by1 - by0) * k) / 2.0 - by0 * k);
-    hits.items.push((Hit::Pet, x, x + w));
-    w
-}
-
-/// The same in a bar at the left or right: as wide as the bar allows
-fn docked_cat_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y: f32) -> f32 {
-    let Some(frame) = m.cat else { return 0.0 };
-    let w = c.theme.width as f32;
-    let (bx0, by0, bx1, by1) = crate::roamer::SLEEP_BOX;
-    let k = (w - 10.0) / (bx1 - bx0);
-    let h = (by1 - by0) * k + 12.0;
-    hover_pill_v(c, hover == Some(Hit::Pet), y, h);
-    sleeping_cat(c, frame, k, 5.0 - bx0 * k, y + 6.0 - by0 * k);
-    h
-}
-
-/// The sleeping cat's frame, its canvas scaled by `k` with its top-left at (x, y), logical
-fn sleeping_cat(c: &mut Ctx, frame: usize, k: f32, x: f32, y: f32) {
-    if c.dry {
-        return;
-    }
-    let s = c.s;
-    let width = (crate::roamer::CANVAS.0 * k * s).round() as u32;
-    c.art.cat(width).draw(c.pm, crate::roamer::Act::Sleep, frame, false, (x * s).round() as i32, (y * s).round() as i32);
-}
 
 /// Low (on battery, at or under the threshold), charging, plugged in and full, or normal
 pub fn battery_colour(t: &Theme, b: &crate::sys::Battery) -> Rgba {
@@ -796,7 +755,6 @@ fn item_v(c: &mut Ctx, md: Module, m: &Model, hover: Option<Hit>, y: f32, hits: 
     let w = c.theme.width as f32;
     let (hit, h) = match md {
         Module::Workspaces => return workspaces_v(c, m, hover, y, hits),
-        Module::DockedCat => (Hit::Pet, docked_cat_v(c, m, hover, y)),
         Module::Clock => (Hit::Clock, clock_v(c, m, hover, y)),
         Module::Critters => (Hit::Cat, critters_v(c, m, hover, y)),
         Module::Wifi => {
@@ -873,24 +831,20 @@ fn clock_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y: f32) -> f32 {
     h
 }
 
-/// The critters one under another, shrunk to the bar's width if need be, the typing speed under
+/// The tabbies one under another, shrunk to the bar's width if need be, the typing speed under
 fn critters_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y: f32) -> f32 {
     let t = c.theme;
     let w = t.width as f32;
-    let size = t.critter_w.min(w - 6.0);
-    let ch = size * crate::art::ASPECT;
+    let size = tabby_size(t);
+    let ch = size * crate::tabby::ASPECT;
     let ts = t.text_size - 2.0;
     let wpm = if t.show_wpm { m.wpm.to_string() } else { String::new() };
     let text_h = if wpm.is_empty() { 0.0 } else { ts + 4.0 };
-    let h = m.docked.len() as f32 * (ch + 2.0) + text_h + 10.0;
+    let h = m.docked as f32 * (ch + 2.0) + text_h + 10.0;
     hover_pill_v(c, hover == Some(Hit::Cat), y, h);
     let mut cy = y + 5.0;
-    let s = c.s;
-    for kind in &m.docked {
-        if !c.dry {
-            let pose = crate::art::Pose { paw: m.paw, stroke: m.stroke };
-            crate::art::draw_critter(c.pm, c.art, t, kind, pose, ((w - size) / 2.0 * s).round() as i32, (cy * s).round() as i32, (size * s).round() as u32);
-        }
+    for _ in 0..m.docked {
+        tabby(c, m, size, (w - size) / 2.0, cy);
         cy += ch + 2.0;
     }
     if !wpm.is_empty() {

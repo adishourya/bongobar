@@ -116,11 +116,14 @@ show_percent = true
 # low      = "#d78890"      # default: colours.urgent
 
 [critters]
-bar_size = 38           # width of a critter docked in the bar
+# The tabby at its keyboard: it taps along as you type (left paw, right paw), slams and bangs
+# when you type fast, naps when you stop, and purrs when you rub the pointer over it. Click it
+# in the bar to set it floating on that display; drag it, drag its corner to resize it, and
+# hover it for + (another one), dock and remove.
+bar_size = 38           # width of one docked in the bar
 show_wpm = true
-keyboard = true         # a keyboard to bang on; the key under the paw lights up
-# keyboard_colour = "#3a3a3c"
-# key_lit = "#fc9aa4"   # the pink of the bongo cat's paw pads
+slam_wpm = 25           # from this typing speed the paws slam and bang instead of tapping
+nap_after = 20          # seconds without a key press before it falls asleep
 
 [notifications]
 position = "right"      # or "left": where toasts and the panel appear
@@ -128,14 +131,3 @@ timeout = 5             # seconds, when the sender doesn't say
 max_toasts = 3
 toast_width = 360
 centre_width = 380
-
-[cat]
-# An orange cat that lives over your windows: it naps, wakes to run after the pointer (or off
-# somewhere), bats at the pointer once it catches up, and is petted when you rub the pointer
-# over it. Click it to wake it; right-click it and it goes to sleep in the bar (click it there to
-# let it out). `bongobar ipc cat hide|show|toggle|wake|dock`.
-enabled = true
-size = 130              # width of its picture
-speed = 260             # running, pixels a second
-sleepiness = 0.5        # 0 to 1: how long it naps (20 s up to about 4 min)
-chase = 0.6             # 0 to 1: how often it goes after the pointer on waking

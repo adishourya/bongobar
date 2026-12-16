@@ -65,7 +65,6 @@ struct File {
     battery: BatteryFile,
     critters: CrittersFile,
     notifications: NotifsFile,
-    cat: CatFile,
 }
 
 #[derive(Deserialize)]
@@ -149,9 +148,6 @@ pub enum Module {
     Wifi,
     Battery,
     Notifications,
-    /// The roaming cat asleep in the bar: placed after the critters (or at the end) while it is
-    /// docked, never named in [layout]
-    DockedCat,
     /// The laptop keyboard switch (laptopkb.rs)
     LaptopKeyboard,
 }
@@ -340,41 +336,18 @@ impl Default for BatteryFile {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct CrittersFile {
-    /// Width of a critter docked in the bar
+    /// Width of a tabby docked in the bar
     bar_size: f32,
     show_wpm: bool,
-    /// The keyboard the critters bang on
-    keyboard: bool,
-    keyboard_colour: Option<Colour>,
-    /// The key a paw is pressing
-    key_lit: Option<Colour>,
+    /// From this typing speed the paws slam and bang instead of tapping
+    slam_wpm: u32,
+    /// Seconds without a key press before it falls asleep
+    nap_after: f32,
 }
 
 impl Default for CrittersFile {
     fn default() -> Self {
-        CrittersFile { bar_size: 38.0, show_wpm: true, keyboard: true, keyboard_colour: None, key_lit: None }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct CatFile {
-    /// The orange cat that roams the desktop
-    enabled: bool,
-    /// Width of its picture, logical pixels
-    size: f32,
-    /// Running speed, logical pixels a second
-    speed: f32,
-    /// 0 to 1: how long its naps are
-    sleepiness: f32,
-    /// 0 to 1: how often it goes after the pointer on waking (else it runs somewhere else)
-    chase: f32,
-}
-
-impl Default for CatFile {
-    fn default() -> Self {
-        let c = crate::roamer::Cfg::default();
-        CatFile { enabled: true, size: c.size, speed: c.speed, sleepiness: c.sleepiness, chase: c.chase }
+        CrittersFile { bar_size: 38.0, show_wpm: true, slam_wpm: 25, nap_after: 20.0 }
     }
 }
 
@@ -443,15 +416,12 @@ pub struct Theme {
     pub bat_percent: bool,
 
     pub critter_w: f32,
-    pub keyboard: bool,
-    pub keyboard_slab: Rgba,
-    pub key_lit: Rgba,
     pub show_wpm: bool,
+    pub slam_wpm: u32,
+    pub nap_after: f64,
 
     pub notifs_left: bool,
     pub toast_timeout: std::time::Duration,
-    pub cat_enabled: bool,
-    pub cat: crate::roamer::Cfg,
     pub toasts_max: usize,
     pub toast_w: f32,
     pub centre_w: f32,
@@ -591,19 +561,11 @@ impl Theme {
 
             critter_w: f.critters.bar_size.clamp(16.0, 200.0),
             show_wpm: f.critters.show_wpm,
-            keyboard: f.critters.keyboard,
-            keyboard_slab: or(f.critters.keyboard_colour, Colour(Rgba::hex(0x3a3a3c))),
-            key_lit: or(f.critters.key_lit, Colour(Rgba::hex(0xfc9aa4))),
+            slam_wpm: f.critters.slam_wpm.min(1000),
+            nap_after: f.critters.nap_after.clamp(1.0, 86400.0) as f64,
 
             notifs_left: position(&f.notifications.position, "right", "left", "notifications.position")?,
             toast_timeout: std::time::Duration::from_secs_f32(f.notifications.timeout.clamp(0.5, 3600.0)),
-            cat_enabled: f.cat.enabled,
-            cat: crate::roamer::Cfg {
-                size: f.cat.size.clamp(40.0, 600.0),
-                speed: f.cat.speed.clamp(20.0, 3000.0),
-                sleepiness: f.cat.sleepiness.clamp(0.0, 1.0),
-                chase: f.cat.chase.clamp(0.0, 1.0),
-            },
             toasts_max: f.notifications.max_toasts.clamp(1, 10),
             toast_w: f.notifications.toast_width.clamp(200.0, 1200.0),
             centre_w: f.notifications.centre_width.clamp(200.0, 1200.0),
