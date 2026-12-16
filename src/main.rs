@@ -442,9 +442,11 @@ impl App {
                 }
                 changed = true;
             }
-            // its display unplugged: on the focused one meanwhile, its own still saved
+            // its display unplugged: on another meanwhile (where it already is, else the focused
+            // one), its own still saved
             let own = c.output.clone().unwrap_or_default();
-            let shown_on = match displays.iter().find(|d| d.0 == own) {
+            let current = self.floaters.iter().find(|f| f.id == c.id).map(|f| f.output.clone());
+            let shown_on = match displays.iter().find(|d| d.0 == own).or_else(|| displays.iter().find(|d| Some(&d.0) == current.as_ref())) {
                 Some(d) => d,
                 None => {
                     let f = focused.get_or_insert_with(|| self.focused_display()).clone();
@@ -652,13 +654,7 @@ impl App {
                 };
                 let size = self.displays().into_iter().find(|d| d.0 == name).map(|d| d.2);
                 let Some(c) = self.critters.get_mut(id) else { return format!("error: no critter {id} (critters list)") };
-                // kept where it is if that is on the new display too, else to its corner
-                if let Some((w, h)) = size
-                    && (c.x + c.size > w || c.y + c.size * art::ASPECT as f64 > h)
-                {
-                    (c.x, c.y) = (-1.0, -1.0);
-                }
-                c.output = Some(name);
+                critters::rehome(c, &name, size);
             }
             _ => return format!("error: {}", ipc::HELP),
         }
@@ -721,8 +717,10 @@ impl App {
             self.floaters.iter_mut().for_each(|f| f.dirty = true);
         }
         let docked: Vec<String> = self.critters.docked().map(|c| c.kind.clone()).collect();
-        if docked != self.model.docked || moved || self.critters.wpm != self.model.wpm {
+        let floating_on: Vec<String> = self.critters.floating().map(|c| c.output.clone().unwrap_or_default()).collect();
+        if docked != self.model.docked || floating_on != self.model.floating_on || moved || self.critters.wpm != self.model.wpm {
             self.model.docked = docked;
+            self.model.floating_on = floating_on;
             self.model.paw = self.critters.paw;
             self.model.stroke = self.critters.stroke;
             self.model.wpm = self.critters.wpm;
@@ -1036,6 +1034,7 @@ impl App {
             b.dirty = false;
             // its own display's workspace, for this bar only
             self.model.ws.active = b.ws_active;
+            self.model.here.clone_from(&b.name);
             self.model.ws_slots = (1..=last).filter_map(|id| b.ws_anim.slot(id, now)).collect();
             if self.model.ws_slots.len() != last as usize {
                 self.model.ws_slots.clear(); // drawn still from the theme
@@ -1175,6 +1174,8 @@ fn snapshot(path: &str, hover: Option<&str>) {
         notif_count: 2,
         dnd: false,
         docked: vec!["bongo".into()],
+        floating_on: Vec::new(),
+        here: String::new(),
         paw: art::Paw::Left,
         stroke: 3,
         wpm: 64,
@@ -1357,6 +1358,7 @@ fn main() {
     let mut event_loop: EventLoop<App> = EventLoop::try_new().expect("event loop");
     let handle = event_loop.handle();
 
+    let cat_state = cat_saved();
     let mut app = App {
         registry: RegistryState::new(&globals),
         seat: SeatState::new(&globals, &qh),
@@ -1394,9 +1396,9 @@ fn main() {
         cat_hidden: false,
         cat_check: true,
         frame_check: true,
-        cat_on: None,
+        cat_on: cat_state.display,
         epoch: std::time::Instant::now(),
-        cat_docked: cat_docked_saved(),
+        cat_docked: cat_state.docked,
         cat_out_at: None,
         dock_timer: None,
         dock_tick: 0,
@@ -1732,11 +1734,7 @@ impl App {
         match ev.kind {
             PointerEventKind::Press { button: BTN_LEFT, .. } => match hover {
                 Some(bar::Hit::Workspace(id)) => self.focus_workspace(id),
-                Some(bar::Hit::Cat) => {
-                    self.critters.toggle_all();
-                    self.critters.save();
-                    self.sync_critters();
-                }
+                Some(bar::Hit::Cat) => self.critters_click(i),
                 Some(bar::Hit::Notifs) => self.open_centre(self.centre.is_none()),
                 Some(bar::Hit::Pet) => self.undock_cat(Some(i)),
                 Some(bar::Hit::LaptopKb) => {
@@ -1756,6 +1754,33 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// The critters in bar `i` clicked: whatever is docked floats out on its display; else the
+    /// ones floating there dock; else the ones on other displays come over; with none at all, a
+    /// bongo cat comes out there
+    fn critters_click(&mut self, i: usize) {
+        let here = self.bars[i].name.clone();
+        let size = self.displays().into_iter().find(|d| d.0 == here).map(|d| d.2);
+        let on_here = |c: &critters::Companion| !c.docked && c.output.as_deref() == Some(here.as_str());
+        if self.critters.docked().next().is_some() {
+            for c in self.critters.list.iter_mut().filter(|c| c.docked) {
+                c.docked = false;
+                critters::rehome(c, &here, size);
+            }
+        } else if self.critters.list.iter().any(on_here) {
+            for c in self.critters.list.iter_mut().filter(|c| on_here(c)) {
+                c.docked = true;
+            }
+        } else if self.critters.list.is_empty() {
+            self.critters.add("bongo", -1.0, -1.0, critters::DEFAULT_SIZE, Some(here));
+        } else {
+            for c in &mut self.critters.list {
+                critters::rehome(c, &here, size);
+            }
+        }
+        self.critters.save();
+        self.sync_critters();
     }
 
     fn popup_pointer(&mut self, which: Surf, ev: &PointerEvent) {
@@ -2054,7 +2079,7 @@ impl App {
             // it's at the bar: in it goes. This timer ends here; the surface goes on the next pass.
             c.timer = None;
             self.cat_docked = true;
-            save_cat_docked(true);
+            self.save_cat(true);
             self.cat_check = true;
             return None;
         }
@@ -2149,17 +2174,28 @@ fn cat_state_path() -> std::path::PathBuf {
     critters::state_dir().join("bongobar/cat.json")
 }
 
-/// Whether the cat was asleep in the bar when bongobar last stopped
-fn cat_docked_saved() -> bool {
-    std::fs::read_to_string(cat_state_path()).is_ok_and(|s| s.contains("\"docked\":true"))
+/// The cat as bongobar last left it: asleep in the bar or out, and the display it was let out on
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct CatState {
+    docked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display: Option<String>,
 }
 
-fn save_cat_docked(docked: bool) {
-    let p = cat_state_path();
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
+fn cat_saved() -> CatState {
+    std::fs::read_to_string(cat_state_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+impl App {
+    fn save_cat(&self, docked: bool) {
+        let p = cat_state_path();
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(s) = serde_json::to_string(&CatState { docked, display: self.cat_on.clone() }) {
+            let _ = std::fs::write(p, s + "\n");
+        }
     }
-    let _ = std::fs::write(p, format!("{{\"docked\":{docked}}}\n"));
 }
 
 impl App {
@@ -2196,7 +2232,7 @@ impl App {
             // not out (hidden, say): straight in
             _ => {
                 self.cat_docked = true;
-                save_cat_docked(true);
+                self.save_cat(true);
                 self.cat_check = true;
             }
         }
@@ -2218,7 +2254,7 @@ impl App {
         self.cat_out_at = along.and_then(|a| self.cat_at_bar(a));
         self.cat_docked = false;
         self.cat_hidden = false;
-        save_cat_docked(false);
+        self.save_cat(false);
         self.cat_check = true;
     }
 }

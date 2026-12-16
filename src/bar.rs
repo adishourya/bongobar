@@ -25,6 +25,10 @@ pub struct Model {
     pub dnd: bool,
     /// Kinds of the critters sitting in the bar, in order
     pub docked: Vec<String>,
+    /// The displays the floating critters are on (one entry each), by connector name
+    pub floating_on: Vec<String>,
+    /// The display of the bar being drawn
+    pub here: String,
     pub paw: crate::art::Paw,
     /// Counts key presses, for which keys light
     pub stroke: u32,
@@ -299,7 +303,18 @@ pub fn detail(t: &Theme, m: &Model, hover: Option<Hit>) -> Option<String> {
             };
             if t.bat_percent { state.to_string() } else { format!("{state} · {}%", b.percent) }
         }),
-        Some(Hit::Cat) => Some(if m.docked.is_empty() { "Click to dock the critters".to_string() } else { "Click to set them floating".to_string() }),
+        Some(Hit::Cat) => Some(
+            if !m.docked.is_empty() {
+                "Click to set them floating here"
+            } else if m.floating_on.contains(&m.here) {
+                "Click to dock the critters"
+            } else if !m.floating_on.is_empty() {
+                "Click to bring the critters here"
+            } else {
+                "Click for a bongo cat here"
+            }
+            .to_string(),
+        ),
         Some(Hit::Pet) => Some("Asleep · click to let it out".to_string()),
         Some(Hit::LaptopKb) => m.laptop_kb.map(|off| {
             if off { "Laptop keyboard off · click to turn it on" } else { "Laptop keyboard on · click to turn it off" }.to_string()

@@ -147,6 +147,17 @@ impl Critters {
     }
 }
 
+/// Sends a critter to another display (logical size `size`, if known): it keeps its place if
+/// that is on the new display too, else goes to its corner
+pub fn rehome(c: &mut Companion, output: &str, size: Option<(f64, f64)>) {
+    if let Some((w, h)) = size
+        && (c.x + c.size > w || c.y + c.size * crate::art::ASPECT as f64 > h)
+    {
+        (c.x, c.y) = (-1.0, -1.0);
+    }
+    c.output = Some(output.to_string());
+}
+
 /// The display for a critter saved before critters kept their display: the first output (name,
 /// logical size) its top-left fits on, else None (the caller picks the focused one)
 pub fn fitting_output<'a>(x: f64, y: f64, outputs: impl IntoIterator<Item = (&'a str, (f64, f64))>) -> Option<&'a str> {

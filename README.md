@@ -53,7 +53,9 @@ it goes to sleep in the bar, as above.
   press, read from `/dev/input`, so you must be in the `input` group; the keys where the paw lands
   light up. (The drawn critters are split into body and paws, `tools/split_art.py`, so the
   keyboard goes between them; it sits behind the traced bongo cat, under its lower edge.)
-  - Click the cat in the bar to set them floating.
+  - Click the critters in a bar to set them floating on that bar's display; click again to dock
+    them. Clicked in another display's bar, floating ones come over to it, and with no critters
+    at all a bongo cat comes out there.
   - Drag to move; drag the corner to resize. Hover for add / dock / remove.
   - Each floats on its own display and stays there. `ipc critter add <kind> [display]` puts a
     new one on the display named (a connector, such as `HDMI-A-1`), else on the focused one; the
