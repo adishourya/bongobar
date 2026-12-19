@@ -19,6 +19,7 @@ mod laptopkb;
 mod notifs;
 mod panel;
 mod popup;
+mod sound;
 mod sys;
 mod tabby;
 mod theme;
@@ -127,6 +128,9 @@ pub struct App {
     ws_timer: Option<RegistrationToken>,
 
     exit: bool,
+    /// Switch sounds are on (sound.rs); kept in sounds.json
+    sound_on: bool,
+    sound_tx: Option<channel::Sender<sound::Msg>>,
 }
 
 /// The bar on one display, and what goes with it there
@@ -583,6 +587,16 @@ impl App {
             ["panel", "close"] => self.open_centre(false),
             ["dnd"] => self.toggle_dnd(),
             ["clear"] => self.clear_notifs(),
+            ["sound", what @ ..] if what.len() <= 1 => {
+                let on = match what.first().copied() {
+                    None | Some("toggle") => !self.sound_on,
+                    Some("on") => true,
+                    Some("off") => false,
+                    Some("packs") => return sound::packs().join("\n"),
+                    Some(_) => return format!("error: {}", ipc::HELP),
+                };
+                return self.set_sound(on).map_or_else(|e| format!("error: {e}"), |_| if self.sound_on { "on" } else { "off" }.into());
+            }
             ["critters"] | ["critters", "toggle"] => self.critters.toggle_all(),
             ["critters", "dock"] => self.critters.list.iter_mut().for_each(|c| c.docked = true),
             ["critters", "float"] => self.critters.list.iter_mut().for_each(|c| c.docked = false),
@@ -809,21 +823,27 @@ impl App {
 
     fn config_error(&mut self, e: &str) {
         eprintln!("bongobar: {}: {e}", theme::config_path().display());
+        // toml's message: "… at line 2, column 1", the line drawn, then what is wrong
+        let body = {
+            let first = e.lines().next().unwrap_or(e).replace("TOML parse error ", "");
+            let last = e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+            if last == e.lines().next().unwrap_or("") { first } else { format!("{last} ({first})") }
+        };
+        self.toast("Config not applied", body, "bongobar-config");
+    }
+
+    /// A short notification from bongobar itself; a newer one with the same tag replaces it
+    fn toast(&mut self, summary: &str, body: String, tag: &str) {
         let n = notifs::Notif {
             id: 0,
             app: "bongobar".into(),
-            summary: "Config not applied".into(),
-            // toml's message: "… at line 2, column 1", the line drawn, then what is wrong
-            body: {
-                let first = e.lines().next().unwrap_or(e).replace("TOML parse error ", "");
-                let last = e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
-                if last == e.lines().next().unwrap_or("") { first } else { format!("{last} ({first})") }
-            },
+            summary: summary.into(),
+            body,
             icon: String::new(),
             urgency: 1,
             actions: vec![],
             value: None,
-            tag: Some("bongobar-config".into()),
+            tag: Some(tag.into()),
             transient: true,
             expires: Some(std::time::Instant::now() + std::time::Duration::from_secs(8)),
             toast: true,
@@ -835,12 +855,52 @@ impl App {
         self.notif_dirty = true;
     }
 
+    /// Turns the switch sounds on or off. Loading happens on the sound thread; a pack that fails
+    /// comes back as sound::Msg::Failed.
+    fn set_sound(&mut self, on: bool) -> Result<(), String> {
+        let was = self.sound_on;
+        let res = if on {
+            sound::find(&self.theme.sound_pack).map(|dir| {
+                if let Some(tx) = &self.sound_tx {
+                    sound::start(dir, self.theme.sound_volume, tx.clone());
+                }
+            })
+        } else {
+            sound::stop();
+            Ok(())
+        };
+        self.sound_on = on && res.is_ok();
+        if self.sound_on != was {
+            sound::save_on(self.sound_on);
+            self.floaters.iter_mut().for_each(|f| f.dirty = true);
+        }
+        res
+    }
+
+    fn sound_msg(&mut self, m: sound::Msg) {
+        match m {
+            sound::Msg::Loaded(name, bytes) => eprintln!("bongobar: switch sounds: {name} ({:.1} MB)", bytes as f64 / 1e6),
+            sound::Msg::Failed(e) => {
+                eprintln!("bongobar: switch sounds: {e}");
+                let _ = self.set_sound(false);
+                self.toast("Switch sounds off", e, "bongobar-sound");
+            }
+        }
+    }
+
     /// Switches to new settings, redoing only what they touch.
     fn apply_theme(&mut self, t: theme::Theme) {
         if t == self.theme {
             return;
         }
         let old = std::mem::replace(&mut self.theme, t);
+        if self.sound_on && self.theme.sound_pack != old.sound_pack {
+            if let Err(e) = self.set_sound(true) {
+                self.toast("Switch sounds off", e, "bongobar-sound");
+            }
+        } else if self.theme.sound_volume != old.sound_volume {
+            sound::set_volume(self.theme.sound_volume);
+        }
         let t = &self.theme;
         if t.font != old.font {
             match theme::font_path(&t.font).map(|p| draw::Text::load(&p)) {
@@ -1036,6 +1096,7 @@ impl App {
         self.draw_frames();
         let mut drew = false;
         let asked = self.secs();
+        let sound_on = self.sound_on;
         for f in self.floaters.iter_mut().filter(|f| f.dirty && f.panel.configured) {
             drew = true;
             f.dirty = false;
@@ -1043,7 +1104,7 @@ impl App {
             let pm = f.panel.canvas();
             let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
             let pose = f.shown.unwrap_or(tabby::Pose::still((tabby::Row::Sleep, 0)));
-            float::draw(&mut ctx, pose, w, h, f.hover);
+            float::draw(&mut ctx, pose, w, h, f.hover, sound_on);
             if std::mem::take(&mut self.want_frame) {
                 self.frame_pending = Some(asked);
                 f.panel.surface().frame(&self.qh, panel::FrameCb);
@@ -1412,6 +1473,22 @@ fn main() {
             tabby::contact_sheet(width, steps).expect("sheet").save_png(out).expect("png");
             return;
         }
+        // a sound pack typed into a WAV, to check it without a sound card (not in --help)
+        Some("--sound-test") => {
+            let (Some(pack), Some(out)) = (args.get(2), args.get(3)) else {
+                eprintln!("bongobar --sound-test <pack> <out.wav> [text]");
+                std::process::exit(2);
+            };
+            let text = args.get(4).map_or("the quick brown fox jumps over the lazy dog", String::as_str);
+            match sound::find(pack).and_then(|d| sound::render_test(&d, std::path::Path::new(out), text, 100)) {
+                Ok(m) => println!("{m}"),
+                Err(e) => {
+                    eprintln!("bongobar: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         Some("--default-config") => {
             print!("{}", theme::EXAMPLE);
             return;
@@ -1493,6 +1570,8 @@ fn main() {
         epoch: std::time::Instant::now(),
         ws_timer: None,
         exit: false,
+        sound_on: false,
+        sound_tx: None,
     };
     if let Ok(mut st) = app.notifs.lock() {
         st.default_timeout = Some(app.theme.toast_timeout);
@@ -1572,6 +1651,22 @@ fn main() {
         Err(e) if app.hyprland => eprintln!("bongobar: no Hyprland event socket ({e}); workspaces will not update"),
         Err(_) if app.ext_ws.is_none() => eprintln!("bongobar: the compositor offers no ext-workspace-v1; workspaces will not show"),
         Err(_) => {}
+    }
+
+    // Switch sounds: the player reports whether its pack loaded
+    let (sound_tx, sound_rx) = channel::channel::<sound::Msg>();
+    app.sound_tx = Some(sound_tx);
+    handle
+        .insert_source(sound_rx, |ev, _, app| {
+            if let ChanEvent::Msg(m) = ev {
+                app.sound_msg(m);
+            }
+        })
+        .expect("sound channel");
+    if sound::load_on()
+        && let Err(e) = app.set_sound(true)
+    {
+        app.toast("Switch sounds off", e, "bongobar-sound");
     }
 
     let (key_tx, key_rx) = channel::channel::<keys::Msg>();
@@ -1939,14 +2034,15 @@ impl App {
         }
         let f = &mut self.floaters[i];
         let PointerEventKind::Press { button: BTN_LEFT, .. } = ev.kind else { return };
-        let (id, x, y, size) = (f.id.clone(), f.x, f.y, f.size);
+        let (id, size) = (f.id.clone(), f.size);
         match hover {
             Some(float::FHit::Body) => f.drag = Some(Drag::Move { gx: px, gy: py }),
             Some(float::FHit::Resize) => f.drag = Some(Drag::Resize { off: size - px }),
-            Some(float::FHit::Add) => {
-                let nx = (x - size - 8.0).max(0.0);
-                let on = self.critters.list.iter().find(|c| c.id == id).and_then(|c| c.output.clone());
-                self.critters.add(nx, y, size, on);
+            Some(float::FHit::Sound) => {
+                if let Err(e) = self.set_sound(!self.sound_on) {
+                    self.toast("Switch sounds off", e, "bongobar-sound");
+                }
+                return;
             }
             Some(float::FHit::Dock) => {
                 if let Some(c) = self.critters.get_mut(&id) {

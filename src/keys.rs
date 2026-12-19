@@ -1,5 +1,6 @@
 //! What the critters need to know about typing, ported from bongo-keys: a press on any keyboard
-//! (never which key), and the typing speed. One small thread per keyboard under /dev/input (the
+//! (never which key), and the typing speed. Which key goes only to the switch sounds (sound.rs),
+//! and only while they are on. One small thread per keyboard under /dev/input (the
 //! user is in the `input` group), and one that does the speed maths and reports to the main loop.
 //!
 //! The speed is the typing-test measure: net characters (letters, digits, punctuation, Space, Tab
@@ -69,7 +70,10 @@ fn watch(path: PathBuf, mut dev: Device, tx: Sender<Event>) {
             let InputEventKind::Key(key) = ev.kind() else { continue };
             let shortcut_mod = is_shortcut_mod(key);
             let sent = match ev.value() {
-                1 => tx.send(Event::Press { typed: typed(key), shortcut_mod }),
+                1 => {
+                    crate::sound::key(key.code());
+                    tx.send(Event::Press { typed: typed(key), shortcut_mod })
+                }
                 0 => tx.send(Event::Release { shortcut_mod }),
                 _ => Ok(()),
             };

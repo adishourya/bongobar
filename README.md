@@ -54,7 +54,8 @@ over it.
   - Click the tabby in a bar to set it floating on that bar's display; click again to dock it.
     Clicked in another display's bar, floating ones come over to it, and with none at all a tabby
     comes out there.
-  - Drag to move; drag the corner to resize. Hover for add (another tabby) / dock / remove.
+  - Drag to move; drag the corner to resize. Hover for switch sounds on/off / dock / remove
+    (`ipc critter add` makes another tabby).
   - Each floats on its own display and stays there. `ipc critter add [display]` puts a new one
     on the display named (a connector, such as `HDMI-A-1`), else on the focused one; the add
     button puts it beside the one clicked. `ipc critter move <id> <display>` sends one elsewhere
@@ -69,11 +70,20 @@ over it.
     Breathing morphs between frames along their motion (`assets/tabby/flow.bin`, made by
     `uv run --project tools/flow tools/prep_flow.py`); the hand and paws crossfade.
     `bongobar --tabby-sheet out.png [width] [steps]` draws every in-between, to check them.
+- **Switch sounds** (off by default): a mechanical keyboard's sound on every key press, from a
+  [Mechvibes](https://mechvibes.com) sound pack (silent, tactile, clicky, thocky...). Put packs
+  (each a folder with its `config.json` and audio) in `~/.local/share/bongobar/sounds/`; none
+  come with bongobar. The speaker button on a floating tabby or `bongobar ipc sound` turns them
+  on, and `[sounds]` picks the pack and volume. Played over PulseAudio's protocol (PipeWire
+  answers it) in pure Rust; the stream closes after 30 s without a key. A typical pack takes
+  about 3 MB while on. Only the sound player learns which key was pressed.
+  `bongobar --sound-test <pack> out.wav [text]` types text into a WAV, to try a pack silently.
 
 ```
 bongobar                     run it (one at a time)
 bongobar ipc panel [open|close]
 bongobar ipc dnd | clear
+bongobar ipc sound [on|off|toggle|packs]
 bongobar ipc critters [dock|float|toggle|list]
 bongobar ipc critter add [display]
 bongobar ipc critter move <id> <display>

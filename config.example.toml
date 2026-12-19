@@ -119,7 +119,7 @@ show_percent = true
 # The tabby at its keyboard: it taps along as you type (left paw, right paw), slams and bangs
 # when you type fast, naps when you stop, and purrs when you rub the pointer over it. Click it
 # in the bar to set it floating on that display; drag it, drag its corner to resize it, and
-# hover it for + (another one), dock and remove.
+# hover it for switch sounds on/off, dock and remove.
 bar_size = 38           # width of one docked in the bar
 show_wpm = true
 slam_wpm = 25           # from this typing speed the paws slam and bang instead of tapping
@@ -127,6 +127,13 @@ nap_after = 20          # seconds without a key press before it falls asleep
 smooth = true           # glide between its frames (morphing) instead of stepping
 max_fps = 0             # frames a second while it moves smoothly; 0 = the display's rate
 sleep_fps = 30          # frames a second while it sleeps (breathing is slow); 0 = as max_fps
+
+[sounds]
+# Mechanical switch sounds on every key press, from a Mechvibes sound pack (a folder with its
+# config.json and audio) in ~/.local/share/bongobar/sounds/. None come with bongobar. Turn them
+# on and off with the speaker button on a floating tabby, or `bongobar ipc sound`.
+pack = ""               # the pack's folder name; empty = the first one there
+volume = 60             # 0 to 100
 
 [notifications]
 position = "right"      # or "left": where toasts and the panel appear

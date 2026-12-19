@@ -64,6 +64,7 @@ struct File {
     workspaces: WsFile,
     battery: BatteryFile,
     critters: CrittersFile,
+    sounds: SoundsFile,
     notifications: NotifsFile,
 }
 
@@ -359,6 +360,21 @@ impl Default for CrittersFile {
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
+struct SoundsFile {
+    /// A pack's folder name under ~/.local/share/bongobar/sounds; empty is the first there
+    pack: String,
+    /// 0 to 100
+    volume: u32,
+}
+
+impl Default for SoundsFile {
+    fn default() -> Self {
+        SoundsFile { pack: String::new(), volume: 60 }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct NotifsFile {
     /// "right" or "left": where toasts and the panel appear
     position: String,
@@ -428,6 +444,8 @@ pub struct Theme {
     pub smooth: bool,
     pub max_fps: u32,
     pub sleep_fps: u32,
+    pub sound_pack: String,
+    pub sound_volume: u32,
 
     pub notifs_left: bool,
     pub toast_timeout: std::time::Duration,
@@ -575,6 +593,8 @@ impl Theme {
             smooth: f.critters.smooth,
             max_fps: f.critters.max_fps.min(1000),
             sleep_fps: f.critters.sleep_fps.min(1000),
+            sound_pack: f.sounds.pack.clone(),
+            sound_volume: f.sounds.volume.min(100),
 
             notifs_left: position(&f.notifications.position, "right", "left", "notifications.position")?,
             toast_timeout: std::time::Duration::from_secs_f32(f.notifications.timeout.clamp(0.5, 3600.0)),
