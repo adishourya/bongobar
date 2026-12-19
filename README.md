@@ -63,6 +63,12 @@ over it.
   - Saved in `~/.local/state/bongobar/critters.json` (Caelestia's bongo.json v2 shape). The
     bongo cat and the other critters of earlier versions come back as tabbies.
   - Its frames are `assets/tabby/`, cut from `assets/tabby/sheet.png` by `tools/prep_tabby.py`.
+  - It moves smoothly between its frames (`smooth`, on by default): paws ease down and up, petting
+    eases from stroke to stroke, and it breathes in a slow continuous loop. While typing or
+    petting it draws at the display's own rate (`max_fps = 0`), asleep at `sleep_fps` (30).
+    Breathing morphs between frames along their motion (`assets/tabby/flow.bin`, made by
+    `uv run --project tools/flow tools/prep_flow.py`); the hand and paws crossfade.
+    `bongobar --tabby-sheet out.png [width] [steps]` draws every in-between, to check them.
 
 ```
 bongobar                     run it (one at a time)

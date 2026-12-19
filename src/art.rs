@@ -38,6 +38,8 @@ pub struct Art {
     pub icon_font: Option<crate::draw::Text>,
     /// The tabby's frames, one set per width on screen (physical pixels)
     tabbies: HashMap<u32, crate::tabby::Sprites>,
+    /// Where the last bar drawn placed its docked tabbies: (x, y, width), physical pixels
+    pub docked_at: Vec<(i32, i32, u32)>,
 }
 
 impl Art {

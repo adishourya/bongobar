@@ -343,11 +343,17 @@ struct CrittersFile {
     slam_wpm: u32,
     /// Seconds without a key press before it falls asleep
     nap_after: f32,
+    /// Moves smoothly between its frames, morphing, instead of stepping
+    smooth: bool,
+    /// Frames a second while moving smoothly; 0 is the display's own rate
+    max_fps: u32,
+    /// Frames a second while asleep (breathing is slow); 0 is the same as max_fps
+    sleep_fps: u32,
 }
 
 impl Default for CrittersFile {
     fn default() -> Self {
-        CrittersFile { bar_size: 38.0, show_wpm: true, slam_wpm: 25, nap_after: 20.0 }
+        CrittersFile { bar_size: 38.0, show_wpm: true, slam_wpm: 25, nap_after: 20.0, smooth: true, max_fps: 0, sleep_fps: 30 }
     }
 }
 
@@ -419,6 +425,9 @@ pub struct Theme {
     pub show_wpm: bool,
     pub slam_wpm: u32,
     pub nap_after: f64,
+    pub smooth: bool,
+    pub max_fps: u32,
+    pub sleep_fps: u32,
 
     pub notifs_left: bool,
     pub toast_timeout: std::time::Duration,
@@ -563,6 +572,9 @@ impl Theme {
             show_wpm: f.critters.show_wpm,
             slam_wpm: f.critters.slam_wpm.min(1000),
             nap_after: f.critters.nap_after.clamp(1.0, 86400.0) as f64,
+            smooth: f.critters.smooth,
+            max_fps: f.critters.max_fps.min(1000),
+            sleep_fps: f.critters.sleep_fps.min(1000),
 
             notifs_left: position(&f.notifications.position, "right", "left", "notifications.position")?,
             toast_timeout: std::time::Duration::from_secs_f32(f.notifications.timeout.clamp(0.5, 3600.0)),

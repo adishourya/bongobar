@@ -30,7 +30,7 @@ pub struct Model {
     /// The display of the bar being drawn
     pub here: String,
     /// What the docked tabbies show (in the bar being drawn: it may be petted there)
-    pub tabby: Option<crate::tabby::Frame>,
+    pub tabby: Option<crate::tabby::Pose>,
     /// The paw on a key, for the pacman workspace icon
     pub paw: crate::art::Paw,
     pub wpm: u32,
@@ -424,14 +424,19 @@ pub fn tabby_size(t: &Theme) -> f32 {
     if t.vertical() { t.critter_w.min(t.width as f32 - 6.0) } else { t.critter_w.min((t.height as f32 - 2.0) / crate::tabby::ASPECT) }
 }
 
-/// One docked tabby, `size` wide with its canvas's top-left at (x, y), logical
+/// One docked tabby, `size` wide with its canvas's top-left at (x, y), logical. Its place is
+/// noted in `art.docked_at`; with no pose in the model it is left for the caller to draw there
+/// (so the bar under it can be kept, and the tabby alone redrawn as it moves).
 fn tabby(c: &mut Ctx, m: &Model, size: f32, x: f32, y: f32) {
     if c.dry {
         return;
     }
     let s = c.s;
-    let frame = m.tabby.unwrap_or((crate::tabby::Row::Sleep, 0));
-    c.art.tabby((size * s).round() as u32).draw(c.pm, frame, (x * s).round() as i32, (y * s).round() as i32);
+    let (px, py, pw) = ((x * s).round() as i32, (y * s).round() as i32, (size * s).round() as u32);
+    c.art.docked_at.push((px, py, pw));
+    if let Some(pose) = m.tabby {
+        c.art.tabby(pw).draw_pose(c.pm, pose, px, py);
+    }
 }
 
 /// The tabbies sitting in the bar, then the typing speed

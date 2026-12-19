@@ -39,6 +39,23 @@ impl smithay_client_toolkit::dispatch2::Dispatch2<WpFractionalScaleV1, App> for 
     }
 }
 
+/// User data for a frame callback asked for while a tabby moves: when it is done, the tabbies
+/// take their next step
+pub struct FrameCb;
+
+impl smithay_client_toolkit::dispatch2::Dispatch2<smithay_client_toolkit::reexports::client::protocol::wl_callback::WlCallback, App> for FrameCb {
+    fn event(
+        &self,
+        app: &mut App,
+        _: &smithay_client_toolkit::reexports::client::protocol::wl_callback::WlCallback,
+        _: smithay_client_toolkit::reexports::client::protocol::wl_callback::Event,
+        _: &Connection,
+        _: &QueueHandle<App>,
+    ) {
+        app.frame_done();
+    }
+}
+
 pub struct Globals {
     pub compositor: CompositorState,
     pub layer_shell: LayerShell,
@@ -150,6 +167,11 @@ impl Panel {
 
     /// Copies the pixmap into a fresh shm buffer and commits it.
     pub fn present(&mut self, shm: &Shm) {
+        self.present_part(shm, None);
+    }
+
+    /// The same, telling the compositor only `damage` (x, y, w, h, physical) changed
+    pub fn present_part(&mut self, shm: &Shm, damage: Option<(i32, i32, i32, i32)>) {
         let Some(pm) = self.pixmap.as_ref() else { return };
         let (pw, ph) = (pm.width() as i32, pm.height() as i32);
         let stride = pw * 4;
@@ -160,7 +182,8 @@ impl Panel {
         crate::draw::to_shm(pm, canvas);
         let surface = self.layer.wl_surface();
         self.viewport.set_destination(self.w as i32, self.h as i32);
-        surface.damage_buffer(0, 0, pw, ph);
+        let (dx, dy, dw, dh) = damage.unwrap_or((0, 0, pw, ph));
+        surface.damage_buffer(dx, dy, dw, dh);
         if buffer.attach_to(surface).is_ok() {
             self.layer.commit();
         }

@@ -48,10 +48,10 @@ pub fn hit(w: f32, h: f32, x: f32, y: f32, hovered: bool) -> Option<FHit> {
     Some(FHit::Body)
 }
 
-pub fn draw(c: &mut Ctx, frame: crate::tabby::Frame, w: f32, h: f32, hover: Option<FHit>) {
+pub fn draw(c: &mut Ctx, pose: crate::tabby::Pose, w: f32, h: f32, hover: Option<FHit>) {
     draw::clear(c.pm, Rgba(0, 0, 0, 0));
     let pw = (w * c.s).round() as u32;
-    c.art.tabby(pw).draw(c.pm, frame, 0, 0);
+    c.art.tabby(pw).draw_pose(c.pm, pose, 0, 0);
     let Some(hover) = hover else { return };
     let t = c.theme;
     for (what, cx, cy, r) in buttons(w) {

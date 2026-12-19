@@ -124,6 +124,9 @@ bar_size = 38           # width of one docked in the bar
 show_wpm = true
 slam_wpm = 25           # from this typing speed the paws slam and bang instead of tapping
 nap_after = 20          # seconds without a key press before it falls asleep
+smooth = true           # glide between its frames (morphing) instead of stepping
+max_fps = 0             # frames a second while it moves smoothly; 0 = the display's rate
+sleep_fps = 30          # frames a second while it sleeps (breathing is slow); 0 = as max_fps
 
 [notifications]
 position = "right"      # or "left": where toasts and the panel appear

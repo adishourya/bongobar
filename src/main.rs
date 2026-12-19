@@ -60,6 +60,8 @@ const BTN_MIDDLE: u32 = 0x112;
 const KEY_ESC: u32 = 1;
 /// How often the bar redraws while a workspace slot animates
 const WS_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+/// A frame callback not back after this long (seconds) is taken as lost
+const FRAME_LOST: f64 = 0.1;
 const SYS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 /// How often the laptop keyboard switch looks for external keyboards
 const LAPTOP_KB_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
@@ -85,6 +87,12 @@ pub struct App {
     mood: tabby::Mood,
     /// Wakes when the tabbies' frame changes next by itself
     mood_timer: Option<RegistrationToken>,
+    /// A tabby is moving smoothly: the next surface drawn asks the compositor for a frame
+    /// callback, which ticks the tabbies again (so they move at the display's rate)
+    want_frame: bool,
+    /// A frame callback is on its way, asked for then (seconds); one that never comes (its
+    /// surface was replaced, say) counts as lost after FRAME_LOST
+    frame_pending: Option<f64>,
 
     /// One bar on each display
     bars: Vec<BarSurf>,
@@ -142,7 +150,11 @@ struct BarSurf {
     frame_made: Option<(theme::Edge, u32, u32)>,
     /// Its docked tabbies being petted, and the frame they show
     pet: tabby::Pet,
-    tabby: Option<tabby::Frame>,
+    tabby: Option<tabby::Pose>,
+    /// Only its docked tabbies changed: redraw just them
+    tabby_dirty: bool,
+    /// The bar under each docked tabby, as last drawn: (x, y, width on screen, the pixels)
+    under: Vec<(i32, i32, u32, tiny_skia::Pixmap)>,
 }
 
 /// A notification surface and what is drawn on it
@@ -188,7 +200,7 @@ struct Floater {
     dirty: bool,
     /// Being petted, and the frame it shows
     pet: tabby::Pet,
-    shown: Option<tabby::Frame>,
+    shown: Option<tabby::Pose>,
 }
 
 enum Drag {
@@ -375,6 +387,8 @@ impl App {
             frame_made: None,
             pet: tabby::Pet::default(),
             tabby: None,
+            tabby_dirty: false,
+            under: Vec::new(),
         });
         self.frame_check = true;
         self.retarget_ws();
@@ -485,6 +499,8 @@ impl App {
         if changed {
             self.critters.save();
         }
+        // new tabbies start on the right frame, and the timer runs while there are any
+        self.tick_mood();
     }
 
     /// The display named, if connected; else an error naming the ones there are
@@ -662,34 +678,81 @@ impl App {
         self.tick_mood();
     }
 
+    /// The frame callback asked for while a tabby moves came: its next step, at the display's rate
+    pub fn frame_done(&mut self) {
+        self.frame_pending = None;
+        self.tick_mood();
+    }
+
     /// Puts each tabby on the frame it shows now (redrawing the ones that changed), and sets the
     /// timer for when that changes next by itself
     fn tick_mood(&mut self) {
         let now = self.secs();
         let mood = &self.mood;
+        let smooth = self.theme.smooth;
+        let pose = |pet: &tabby::Pet| if smooth { tabby::shown_pose(mood, pet, now) } else { tabby::Pose::still(tabby::shown(mood, pet, now)) };
         // the next change, while there is a tabby to show it
         let mut next = f64::INFINITY;
+        // whether any tabby on show is moving smoothly, whether that changed a picture, and
+        // whether something besides breathing moves (a paw, a petting)
+        let (mut moving, mut changed, mut lively) = (false, false, false);
         for f in &mut self.floaters {
-            let frame = tabby::shown(mood, &f.pet, now);
-            if f.shown != Some(frame) {
-                f.shown = Some(frame);
+            let p = pose(&f.pet);
+            if f.shown != Some(p) {
+                f.shown = Some(p);
                 f.dirty = true;
+                changed = true;
             }
+            moving |= f.pet.moving(now);
+            lively |= f.pet.moving(now);
             next = next.min(f.pet.next_change(now).unwrap_or(f64::INFINITY));
         }
         let docked = self.model.docked > 0;
         for b in &mut self.bars {
-            let frame = docked.then(|| tabby::shown(mood, &b.pet, now));
-            if b.tabby != frame {
-                b.tabby = frame;
-                b.dirty = true;
+            let p = docked.then(|| pose(&b.pet));
+            if b.tabby != p {
+                // tabbies coming or going change the bar's layout; else only they need drawing
+                if b.tabby.is_some() != p.is_some() {
+                    b.dirty = true;
+                } else {
+                    b.tabby_dirty = true;
+                }
+                b.tabby = p;
+                changed = true;
             }
             if docked {
+                moving |= b.pet.moving(now);
+                lively |= b.pet.moving(now);
                 next = next.min(b.pet.next_change(now).unwrap_or(f64::INFINITY));
             }
         }
         if docked || !self.floaters.is_empty() {
+            moving |= mood.moving(now);
+            lively |= mood.moving(now) && !mood.asleep(now);
             next = next.min(mood.next_change(now));
+        } else {
+            moving = false;
+        }
+        let moving = smooth && moving;
+        self.want_frame = false;
+        if moving {
+            // only breathing: at its own, lower rate
+            let fps = if lively || self.theme.sleep_fps == 0 { self.theme.max_fps } else { self.theme.sleep_fps };
+            match fps {
+                // at a set rate, by the timer
+                fps if fps > 0 => next = next.min(now + 1.0 / fps as f64),
+                // at the display's rate: the drawing asks for a frame callback; with nothing to
+                // draw this time (a paw held down), look again shortly
+                _ if changed => {
+                    let lost = self.frame_pending.is_none_or(|t| now - t > FRAME_LOST);
+                    self.want_frame = lost;
+                    // and if the one on its way never comes, start again from the timer
+                    if !lost {
+                        next = next.min(self.frame_pending.unwrap_or(now) + FRAME_LOST);
+                    }
+                }
+                _ => next = next.min(now + 0.006),
+            }
         }
         // the pacman workspace icon chomps along with the paws, tabby or not
         let paw = match mood.frame(now) {
@@ -972,14 +1035,19 @@ impl App {
         }
         self.draw_frames();
         let mut drew = false;
+        let asked = self.secs();
         for f in self.floaters.iter_mut().filter(|f| f.dirty && f.panel.configured) {
             drew = true;
             f.dirty = false;
             let (s, w, h) = (f.panel.scale(), f.panel.w as f32, f.panel.h as f32);
             let pm = f.panel.canvas();
             let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
-            let frame = f.shown.unwrap_or((tabby::Row::Sleep, 0));
-            float::draw(&mut ctx, frame, w, h, f.hover);
+            let pose = f.shown.unwrap_or(tabby::Pose::still((tabby::Row::Sleep, 0)));
+            float::draw(&mut ctx, pose, w, h, f.hover);
+            if std::mem::take(&mut self.want_frame) {
+                self.frame_pending = Some(asked);
+                f.panel.surface().frame(&self.qh, panel::FrameCb);
+            }
             f.panel.present(&self.g.shm);
         }
         if drew {
@@ -1010,14 +1078,42 @@ impl App {
         let focused = self.model.ws.active;
         for i in 0..self.bars.len() {
             let b = &mut self.bars[i];
-            if !(b.dirty && b.panel.configured) {
+            if !b.panel.configured {
+                continue;
+            }
+            if !b.dirty && b.tabby_dirty {
+                // the tabbies alone: put back the bar under each, draw it over, damage just that
+                b.tabby_dirty = false;
+                let pose = b.tabby.unwrap_or(tabby::Pose::still((tabby::Row::Sleep, 0)));
+                let pm = b.panel.canvas();
+                let mut rect: Option<(i32, i32, i32, i32)> = None;
+                for (x, y, w, under) in &b.under {
+                    tabby::put(pm, under, *x, *y);
+                    self.art.tabby(*w).draw_pose(pm, pose, *x, *y);
+                    let (x1, y1) = (x + under.width() as i32, y + under.height() as i32);
+                    rect = Some(match rect {
+                        None => (*x, *y, x1, y1),
+                        Some((a, b2, c, d)) => (a.min(*x), b2.min(*y), c.max(x1), d.max(y1)),
+                    });
+                }
+                if b.tabby.is_some() && std::mem::take(&mut self.want_frame) {
+                    self.frame_pending = Some(now);
+                    b.panel.surface().frame(&self.qh, panel::FrameCb);
+                }
+                b.panel.present_part(&self.g.shm, rect.map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0)));
+                continue;
+            }
+            if !b.dirty {
                 continue;
             }
             b.dirty = false;
+            b.tabby_dirty = false;
             // its own display's workspace, for this bar only
             self.model.ws.active = b.ws_active;
             self.model.here.clone_from(&b.name);
-            self.model.tabby = b.tabby;
+            // the tabbies are drawn after, over a kept copy of the bar under them
+            self.model.tabby = None;
+            self.art.docked_at.clear();
             self.model.ws_slots = (1..=last).filter_map(|id| b.ws_anim.slot(id, now)).collect();
             if self.model.ws_slots.len() != last as usize {
                 self.model.ws_slots.clear(); // drawn still from the theme
@@ -1027,6 +1123,23 @@ impl App {
             let pm = b.panel.canvas();
             let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
             b.hits = bar::draw(&mut ctx, len, &self.model, b.hover);
+            b.under.clear();
+            if let Some(pose) = b.tabby {
+                for (x, y, w) in std::mem::take(&mut self.art.docked_at) {
+                    let (tw, th) = self.art.tabby(w).size();
+                    let r = tiny_skia::IntRect::from_xywh(x, y, tw, th).and_then(|r| pm_rect(b.panel.pixmap.as_ref()?, r));
+                    if let Some(under) = r {
+                        b.under.push((x, y, w, under));
+                    }
+                    if let Some(pm) = b.panel.pixmap.as_mut() {
+                        self.art.tabby(w).draw_pose(pm, pose, x, y);
+                    }
+                }
+            }
+            if b.tabby.is_some() && std::mem::take(&mut self.want_frame) {
+                self.frame_pending = Some(now);
+                b.panel.surface().frame(&self.qh, panel::FrameCb);
+            }
             b.panel.present(&self.g.shm);
             self.model.ws.active = focused;
             self.place_tooltip(i);
@@ -1091,6 +1204,15 @@ impl App {
             }
         }
     }
+}
+
+/// The part of `pm` inside `r`, clipped to it
+fn pm_rect(pm: &tiny_skia::Pixmap, r: tiny_skia::IntRect) -> Option<tiny_skia::Pixmap> {
+    let clip = tiny_skia::IntRect::from_ltrb(r.left().max(0), r.top().max(0), r.right().min(pm.width() as i32), r.bottom().min(pm.height() as i32))?;
+    let mut out = tiny_skia::Pixmap::new(r.width(), r.height())?;
+    let part = pm.clone_rect(clip)?;
+    tabby::put(&mut out, &part, clip.left() - r.left(), clip.top() - r.top());
+    Some(out)
 }
 
 fn bar_anchor(t: &theme::Theme) -> Anchor {
@@ -1159,7 +1281,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
         docked: 1,
         floating_on: Vec::new(),
         here: String::new(),
-        tabby: Some((tabby::Row::Type, 3)),
+        tabby: Some(tabby::Pose::still((tabby::Row::Type, 3))),
         paw: art::Paw::Left,
         wpm: 64,
         ws_slots: Vec::new(),
@@ -1282,6 +1404,14 @@ fn main() {
             return;
         }
         Some("ipc") => std::process::exit(ipc::client(&args[2..])),
+        // every in-between the tabby morphs, for checking by eye (not in --help)
+        Some("--tabby-sheet") => {
+            let out = args.get(2).map_or("tabby-sheet.png", String::as_str);
+            let width = args.get(3).and_then(|w| w.parse().ok()).unwrap_or(200);
+            let steps = args.get(4).and_then(|w| w.parse().ok()).unwrap_or(6);
+            tabby::contact_sheet(width, steps).expect("sheet").save_png(out).expect("png");
+            return;
+        }
         Some("--default-config") => {
             print!("{}", theme::EXAMPLE);
             return;
@@ -1339,6 +1469,8 @@ fn main() {
         critters: critters::Critters::load(),
         mood: tabby::Mood::new(theme.slam_wpm, theme.nap_after),
         mood_timer: None,
+        want_frame: false,
+        frame_pending: None,
         theme,
         // one per display, made as each is announced
         bars: Vec::new(),
