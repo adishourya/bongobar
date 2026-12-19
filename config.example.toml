@@ -129,11 +129,18 @@ max_fps = 0             # frames a second while it moves smoothly; 0 = the displ
 sleep_fps = 30          # frames a second while it sleeps (breathing is slow); 0 = as max_fps
 
 [sounds]
-# Mechanical switch sounds on every key press, from a Mechvibes sound pack (a folder with its
-# config.json and audio) in ~/.local/share/bongobar/sounds/. None come with bongobar. Turn them
-# on and off with the speaker button on a floating tabby, or `bongobar ipc sound`.
-pack = ""               # the pack's folder name; empty = the first one there
+# Mechanical switch sounds on every key press, from Mechvibes sound packs (each a folder with its
+# config.json and audio) in ~/.local/share/bongobar/sounds/. None come with bongobar: download
+# fetches them. Click the speaker on a floating tabby to turn them on and off, right-click it to
+# pick a pack; or `bongobar ipc sound [on|off|toggle|packs|pack <folder>]`.
+pack = ""               # the pack's folder name; empty = the first one there (the menu overrides it)
 volume = 60             # 0 to 100
+release = true          # key-up sounds too, where the pack has them
+# Packs to download when missing: "all" (Mechvibes' 11 keyboard packs, ~18 MB), some of them by
+# name (cherrymx-black-abs, cherrymx-black-pbt, cherrymx-blue-abs, cherrymx-blue-pbt,
+# cherrymx-brown-abs, cherrymx-brown-pbt, cherrymx-red-abs, eg-crystal-purple, eg-oreo,
+# eg-oreo-classic, topre-purple-hybrid-pbt), or https:// links to zips of other packs.
+download = []           # e.g. "all", or ["eg-oreo", "cherrymx-blue-pbt"]
 
 [notifications]
 position = "right"      # or "left": where toasts and the panel appear

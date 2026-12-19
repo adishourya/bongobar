@@ -31,6 +31,11 @@ fn buttons(w: f32) -> [(FHit, f32, f32, f32); 3] {
     out
 }
 
+/// Where a button sits on a critter `w` wide: (centre x, centre y, radius)
+pub fn button(w: f32, what: FHit) -> Option<(f32, f32, f32)> {
+    buttons(w).into_iter().find(|b| b.0 == what).map(|(_, x, y, r)| (x, y, r))
+}
+
 /// What is under (x, y) on a critter `w` x `h` (logical) whose controls show while hovered
 pub fn hit(w: f32, h: f32, x: f32, y: f32, hovered: bool) -> Option<FHit> {
     if x < 0.0 || y < 0.0 || x >= w || y >= h {

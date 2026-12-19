@@ -6,7 +6,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub const HELP: &str = "commands: panel [open|close], dnd, clear, sound [on|off|toggle|packs], critters [dock|float|toggle|list], critter add [display], critter move <id> <display>, laptop-keyboard [on|off|toggle]";
+pub const HELP: &str = "commands: panel [open|close], dnd, clear, sound [on|off|toggle|packs|pack <folder>], critters [dock|float|toggle|list], critter add [display], critter move <id> <display>, laptop-keyboard [on|off|toggle]";
 
 pub fn path() -> PathBuf {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);

@@ -365,12 +365,24 @@ struct SoundsFile {
     pack: String,
     /// 0 to 100
     volume: u32,
+    /// Key-up sounds, where the pack has them
+    release: bool,
+    /// Packs to fetch when missing: "all", bundled names, https:// zips
+    download: Downloads,
 }
 
 impl Default for SoundsFile {
     fn default() -> Self {
-        SoundsFile { pack: String::new(), volume: 60 }
+        SoundsFile { pack: String::new(), volume: 60, release: true, download: Downloads::List(Vec::new()) }
     }
+}
+
+/// `download = "all"` or `download = ["eg-oreo", "https://..."]`
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Downloads {
+    One(String),
+    List(Vec<String>),
 }
 
 #[derive(Deserialize)]
@@ -446,6 +458,8 @@ pub struct Theme {
     pub sleep_fps: u32,
     pub sound_pack: String,
     pub sound_volume: u32,
+    pub sound_release: bool,
+    pub sound_download: Vec<String>,
 
     pub notifs_left: bool,
     pub toast_timeout: std::time::Duration,
@@ -595,6 +609,12 @@ impl Theme {
             sleep_fps: f.critters.sleep_fps.min(1000),
             sound_pack: f.sounds.pack.clone(),
             sound_volume: f.sounds.volume.min(100),
+            sound_release: f.sounds.release,
+            sound_download: match &f.sounds.download {
+                Downloads::One(s) if s.is_empty() => Vec::new(),
+                Downloads::One(s) => vec![s.clone()],
+                Downloads::List(l) => l.clone(),
+            },
 
             notifs_left: position(&f.notifications.position, "right", "left", "notifications.position")?,
             toast_timeout: std::time::Duration::from_secs_f32(f.notifications.timeout.clamp(0.5, 3600.0)),

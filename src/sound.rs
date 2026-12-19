@@ -39,10 +39,13 @@ pub enum Msg {
     /// The pack is loaded and playing (its name and decoded size in bytes)
     Loaded(String, usize),
     Failed(String),
+    /// Packs downloaded (their folders), and those that failed (with why)
+    Fetched(Vec<String>, Vec<String>),
 }
 
 enum Cmd {
-    Key(u16),
+    /// An evdev code, and whether it went down
+    Key(u16, bool),
     Volume(u32),
     /// The server wants this many more bytes on the stream of this generation
     Request(u32, u32),
@@ -53,18 +56,18 @@ enum Cmd {
 
 static SINK: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
 
-/// A key went down (an evdev code). Called from the keyboard reader threads.
-pub fn key(code: u16) {
+/// A key went down or came up (an evdev code). Called from the keyboard reader threads.
+pub fn key(code: u16, down: bool) {
     if let Ok(s) = SINK.lock()
         && let Some(tx) = s.as_ref()
     {
-        let _ = tx.send(Cmd::Key(code));
+        let _ = tx.send(Cmd::Key(code, down));
     }
 }
 
 /// Loads the pack in `dir` and starts playing it (stopping any other). The result comes back as
 /// a [`Msg`].
-pub fn start(dir: PathBuf, volume: u32, out: LoopSender<Msg>) {
+pub fn start(dir: PathBuf, volume: u32, release: bool, out: LoopSender<Msg>) {
     stop();
     let (tx, rx) = mpsc::channel();
     let me = tx.clone();
@@ -83,7 +86,7 @@ pub fn start(dir: PathBuf, volume: u32, out: LoopSender<Msg>) {
             }
         };
         let _ = out.send(Msg::Loaded(pack.name.clone(), pack.bytes()));
-        run(pack, volume, rx, me);
+        run(pack, volume, release, rx, me);
         trim();
     });
 }
@@ -151,39 +154,115 @@ fn state_path() -> PathBuf {
     crate::critters::state_dir().join("bongobar/sounds.json")
 }
 
-/// Whether sound was left on
-pub fn load_on() -> bool {
-    std::fs::read_to_string(state_path())
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v.get("on")?.as_bool())
-        .unwrap_or(false)
+/// What was left: whether sound was on, and the pack picked from the menu
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub on: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pack: Option<String>,
 }
 
-pub fn save_on(on: bool) {
+pub fn load_state() -> State {
+    std::fs::read_to_string(state_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+pub fn save_state(st: &State) {
     let p = state_path();
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let _ = std::fs::write(p, format!("{{\"on\":{on}}}\n"));
+    if let Ok(t) = serde_json::to_string(st) {
+        let _ = std::fs::write(p, t + "\n");
+    }
 }
 
 // ---- packs ----
 
-/// A decoded pack: mono 16-bit clips at one rate, and which clip each key plays
+/// A decoded pack: mono 16-bit clips at one rate, and which clip each key plays going down and
+/// coming up (by evdev code)
 pub struct Pack {
     pub name: String,
     pub rate: u32,
     clips: Vec<Vec<i16>>,
-    /// Mechvibes key code to clip
-    keys: HashMap<u16, usize>,
-    /// The letters' clips, for keys the pack leaves out
-    common: Vec<usize>,
+    press: HashMap<u16, usize>,
+    release: HashMap<u16, usize>,
+    /// The letter keys the pack defines, standing in for keys it leaves out
+    common: Vec<u16>,
 }
 
-/// The Mechvibes code of the letter keys (the same as evdev's)
-fn is_letter(code: u16) -> bool {
-    matches!(code, 16..=25 | 30..=38 | 44..=50)
+fn is_letter(evdev: u16) -> bool {
+    matches!(evdev, 16..=25 | 30..=38 | 44..=50)
+}
+
+/// One key's sound in the pack: a file and its press (and maybe release) segments, in ms. An end
+/// of None runs to the end of the file.
+struct Def {
+    key: u16,
+    file: String,
+    segs: Vec<(f64, Option<f64>)>,
+}
+
+/// The defines of a classic (v1) pack: libuiohook codes to [start, length] in `sound`, or to a
+/// file each
+fn defs_v1(v: &serde_json::Value) -> Result<Vec<Def>, String> {
+    let defines = v.get("defines").and_then(|d| d.as_object()).ok_or("the pack's config.json has no \"defines\"")?;
+    let sound = v.get("sound").and_then(|s| s.as_str());
+    let mut out = Vec::new();
+    for (k, d) in defines {
+        let Some(key) = k.parse::<u16>().ok().and_then(evdev_from_v1) else { continue };
+        match d {
+            serde_json::Value::Array(a) if a.len() >= 2 => {
+                let (Some(start), Some(len)) = (a[0].as_f64(), a[1].as_f64()) else { continue };
+                let file = sound.ok_or("the pack's config.json has no \"sound\" file")?;
+                out.push(Def { key, file: file.into(), segs: vec![(start, Some(start + len))] });
+            }
+            serde_json::Value::String(f) if !f.is_empty() => out.push(Def { key, file: f.clone(), segs: vec![(0.0, None)] }),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// The definitions of a v2 (MechvibesDX) pack: key names to [[start, end] press, [start, end]
+/// release] in `audio_file`, or in a file of the key's own
+fn defs_v2(v: &serde_json::Value) -> Result<Vec<Def>, String> {
+    let defs = v
+        .get("definitions")
+        .or_else(|| v.get("defs"))
+        .and_then(|d| d.as_object())
+        .ok_or("the pack's config.json has no \"definitions\"")?;
+    let main = v.get("audio_file").and_then(|s| s.as_str()).filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+    for (name, d) in defs {
+        let Some(key) = evdev_from_name(name) else { continue };
+        let file = match d.get("audio_file").and_then(|f| f.as_str()).filter(|f| !f.is_empty()).or(main) {
+            Some(f) => f.to_owned(),
+            None => return Err(format!("the pack gives no audio file for {name}")),
+        };
+        let segs: Vec<(f64, Option<f64>)> = match d.get("timing").and_then(|t| t.as_array()) {
+            Some(t) => t
+                .iter()
+                .filter_map(|p| {
+                    let p = p.as_array()?;
+                    Some((p.first()?.as_f64()?, Some(p.get(1)?.as_f64()?)))
+                })
+                .collect(),
+            // a key of its own file, untimed, plays all of it
+            None if d.get("audio_file").is_some() => vec![(0.0, None)],
+            None => continue,
+        };
+        // more than press and release plays nothing, as in Mechvibes
+        if (1..=2).contains(&segs.len()) {
+            out.push(Def { key, file, segs });
+        }
+    }
+    Ok(out)
+}
+
+/// A file name a pack may use: inside its folder
+fn safe_file(f: &str) -> bool {
+    !f.is_empty() && !f.starts_with('/') && !f.split(['/', '\\']).any(|c| c == "..")
 }
 
 impl Pack {
@@ -191,88 +270,73 @@ impl Pack {
         let cfg = dir.join("config.json");
         let text = std::fs::read_to_string(&cfg).map_err(|e| format!("{}: {e}", cfg.display()))?;
         let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", cfg.display()))?;
-        let name = v
-            .get("name")
-            .and_then(|n| n.as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
-        let defines = v.get("defines").and_then(|d| d.as_object()).ok_or("the pack's config.json has no \"defines\"")?;
-
-        // A define is [start ms, length ms] in the pack's one `sound` file, or a file of its own
-        let single = v.get("sound").and_then(|s| s.as_str());
-        let mut list: Vec<(u16, &serde_json::Value)> =
-            defines.iter().filter_map(|(k, d)| Some((k.parse::<u16>().ok()?, d))).collect();
-        list.sort_by_key(|&(k, _)| k);
+        let name = pack_name(&v, dir);
+        let mut defs = if v.get("defines").is_some() { defs_v1(&v)? } else { defs_v2(&v)? };
+        defs.sort_by_key(|d| d.key);
+        if let Some(d) = defs.iter().find(|d| !safe_file(&d.file)) {
+            return Err(format!("the pack names a file outside its folder: {}", d.file));
+        }
 
         // each file decoded once, at the first file's rate; the clips are cut from them
         let mut files: HashMap<&str, Vec<i16>> = HashMap::new();
         let mut rate = 0;
-        for (_, d) in &list {
-            let file = match d {
-                serde_json::Value::Array(a) if a.len() >= 2 => single.ok_or("the pack's config.json has no \"sound\" file")?,
-                serde_json::Value::String(f) if !f.is_empty() => f.as_str(),
-                _ => continue,
-            };
-            if files.contains_key(file) {
+        for d in &defs {
+            if files.contains_key(d.file.as_str()) {
                 continue;
             }
-            let (r, s) = decode(&dir.join(file))?;
+            let (r, s) = decode(&dir.join(&d.file))?;
             if rate == 0 {
                 rate = r;
             }
-            files.insert(file, if r == rate { s } else { resample(&s, r, rate) });
+            files.insert(&d.file, if r == rate { s } else { resample(&s, r, rate) });
         }
 
         let mut clips: Vec<Vec<i16>> = Vec::new();
         let mut seen: HashMap<String, usize> = HashMap::new();
-        let mut keys = HashMap::new();
-        for (code, d) in list {
-            let (id, clip) = match d {
-                serde_json::Value::Array(a) if a.len() >= 2 => {
-                    let (Some(start), Some(len)) = (a[0].as_f64(), a[1].as_f64()) else { continue };
-                    let file = single.unwrap_or_default();
-                    let id = format!("{file}@{start}+{len}");
-                    if let Some(&i) = seen.get(&id) {
-                        keys.insert(code, i);
-                        continue;
+        let (mut press, mut release) = (HashMap::new(), HashMap::new());
+        for d in &defs {
+            let all = &files[d.file.as_str()];
+            let at = |ms: f64| ((ms.max(0.0) * rate as f64 / 1000.0) as usize).min(all.len());
+            for (i, &(start, end)) in d.segs.iter().enumerate() {
+                let id = format!("{}@{start}-{end:?}", d.file);
+                let c = match seen.get(&id) {
+                    Some(&c) => c,
+                    None => {
+                        let (a, b) = (at(start), end.map_or(all.len(), at));
+                        if b <= a {
+                            continue;
+                        }
+                        seen.insert(id, clips.len());
+                        clips.push(all[a..b].to_vec());
+                        clips.len() - 1
                     }
-                    let all = &files[file];
-                    let at = |ms: f64| ((ms.max(0.0) * rate as f64 / 1000.0) as usize).min(all.len());
-                    (id, all[at(start)..at(start + len)].to_vec())
-                }
-                serde_json::Value::String(file) if !file.is_empty() => {
-                    if let Some(&i) = seen.get(file) {
-                        keys.insert(code, i);
-                        continue;
-                    }
-                    (file.clone(), files[file.as_str()].clone())
-                }
-                _ => continue,
-            };
-            if clip.is_empty() {
-                continue;
+                };
+                if i == 0 { press.insert(d.key, c) } else { release.insert(d.key, c) };
             }
-            seen.insert(id, clips.len());
-            keys.insert(code, clips.len());
-            clips.push(clip);
         }
-        if clips.is_empty() {
-            return Err(format!("the pack \"{name}\" defines no sounds"));
+        if press.is_empty() {
+            return Err(format!("the pack \"{name}\" has no keyboard sounds"));
         }
-        let mut common: Vec<usize> = keys.iter().filter(|&(&k, _)| is_letter(k)).map(|(_, &c)| c).collect();
+        let mut common: Vec<u16> = press.keys().copied().filter(|&k| is_letter(k)).collect();
         if common.is_empty() {
-            common = (0..clips.len()).collect();
+            common = press.keys().copied().collect();
         }
         common.sort();
-        common.dedup();
-        Ok(Pack { name, rate, clips, keys, common })
+        Ok(Pack { name, rate, clips, press, release, common })
     }
 
-    /// The clip an evdev key plays: its own, or a letter's chosen by the code, so each key keeps
-    /// one sound
-    pub fn clip_for(&self, evdev: u16) -> usize {
-        let code = mechvibes_code(evdev);
-        self.keys.get(&code).copied().unwrap_or(self.common[code as usize % self.common.len()])
+    /// The clip a key plays going down or coming up: its own, or else a letter's chosen by the
+    /// code, so each key keeps one sound. None when the pack has no release sounds.
+    pub fn clip_for(&self, evdev: u16, down: bool) -> Option<usize> {
+        let map = if down { &self.press } else { &self.release };
+        if map.is_empty() {
+            return None;
+        }
+        map.get(&evdev).or_else(|| map.get(&self.common[evdev as usize % self.common.len()])).copied()
+    }
+
+    pub fn has_release(&self) -> bool {
+        !self.release.is_empty()
     }
 
     /// Memory the clips take
@@ -281,31 +345,140 @@ impl Pack {
     }
 }
 
-/// Mechvibes names keys by libuiohook's codes: XT scan codes, which are evdev's for the main
+/// The name a pack shows: its config's `name`, else its folder's
+fn pack_name(v: &serde_json::Value, dir: &Path) -> String {
+    v.get("name")
+        .and_then(|n| n.as_str())
+        .filter(|n| !n.trim().is_empty())
+        .map(|n| n.trim().to_owned())
+        .unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned())
+}
+
+/// The installed packs with the names they show, sorted by name: (folder, name)
+pub fn pack_names() -> Vec<(String, String)> {
+    let dir = sounds_dir();
+    let mut out: Vec<(String, String)> = packs()
+        .into_iter()
+        .map(|p| {
+            let v = std::fs::read_to_string(dir.join(&p).join("config.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .unwrap_or_default();
+            let name = pack_name(&v, &dir.join(&p));
+            (p, name)
+        })
+        .collect();
+    out.sort_by_key(|p| p.1.to_lowercase());
+    out
+}
+
+/// Classic packs name keys by libuiohook's codes: XT scan codes, which are evdev's for the main
 /// block, and 0x0Exx / 0xE0xx for the extended keys.
-pub fn mechvibes_code(evdev: u16) -> u16 {
-    match evdev {
-        96 => 3612,   // keypad Enter
-        97 => 3613,   // right Ctrl
-        98 => 3637,   // keypad /
-        99 => 3639,   // Print Screen
-        100 => 3640,  // right Alt
-        102 => 3655,  // Home
-        103 => 57416, // Up
-        104 => 3657,  // Page Up
-        105 => 57419, // Left
-        106 => 57421, // Right
-        107 => 3663,  // End
-        108 => 57424, // Down
-        109 => 3665,  // Page Down
-        110 => 3666,  // Insert
-        111 => 3667,  // Delete
-        119 => 3653,  // Pause
-        125 => 3675,  // left Super
-        126 => 3676,  // right Super
-        127 => 3677,  // Menu
-        c => c,
+const V1_EXTENDED: [(u16, u16); 19] = [
+    (3612, 96),   // keypad Enter
+    (3613, 97),   // right Ctrl
+    (3637, 98),   // keypad /
+    (3639, 99),   // Print Screen
+    (3640, 100),  // right Alt
+    (3655, 102),  // Home
+    (57416, 103), // Up
+    (3657, 104),  // Page Up
+    (57419, 105), // Left
+    (57421, 106), // Right
+    (3663, 107),  // End
+    (57424, 108), // Down
+    (3665, 109),  // Page Down
+    (3666, 110),  // Insert
+    (3667, 111),  // Delete
+    (3653, 119),  // Pause
+    (3675, 125),  // left Super
+    (3676, 126),  // right Super
+    (3677, 127),  // Menu
+];
+
+fn evdev_from_v1(code: u16) -> Option<u16> {
+    match code {
+        1..=88 => Some(code),
+        _ => V1_EXTENDED.iter().find(|&&(c, _)| c == code).map(|&(_, e)| e),
     }
+}
+
+/// v2 packs name keys as the web's KeyboardEvent.code does
+pub fn evdev_from_name(name: &str) -> Option<u16> {
+    const ROW: [(&str, u16); 4] = [("QWERTYUIOP", 16), ("ASDFGHJKL", 30), ("ZXCVBNM", 44), ("1234567890", 2)];
+    if let Some(l) = name.strip_prefix("Key").filter(|l| l.len() == 1) {
+        return ROW[..3].iter().find_map(|(r, first)| r.find(l).map(|i| first + i as u16));
+    }
+    if let Some(d) = name.strip_prefix("Digit").filter(|d| d.len() == 1) {
+        return ROW[3].0.find(d).map(|i| 2 + i as u16);
+    }
+    if let Some(n) = name.strip_prefix('F').and_then(|n| n.parse::<u16>().ok()) {
+        return match n {
+            1..=10 => Some(58 + n),
+            11 | 12 => Some(76 + n),
+            _ => None,
+        };
+    }
+    Some(match name {
+        "Escape" => 1,
+        "Minus" => 12,
+        "Equal" => 13,
+        "Backspace" => 14,
+        "Tab" => 15,
+        "BracketLeft" => 26,
+        "BracketRight" => 27,
+        "Enter" => 28,
+        "ControlLeft" => 29,
+        "Semicolon" => 39,
+        "Quote" => 40,
+        "Backquote" => 41,
+        "ShiftLeft" => 42,
+        "Backslash" => 43,
+        "Comma" => 51,
+        "Period" => 52,
+        "Slash" => 53,
+        "ShiftRight" => 54,
+        "NumpadMultiply" => 55,
+        "AltLeft" => 56,
+        "Space" => 57,
+        "CapsLock" => 58,
+        "NumLock" => 69,
+        "ScrollLock" => 70,
+        "Numpad7" => 71,
+        "Numpad8" => 72,
+        "Numpad9" => 73,
+        "NumpadSubtract" => 74,
+        "Numpad4" => 75,
+        "Numpad5" => 76,
+        "Numpad6" => 77,
+        "NumpadAdd" => 78,
+        "Numpad1" => 79,
+        "Numpad2" => 80,
+        "Numpad3" => 81,
+        "Numpad0" => 82,
+        "NumpadDecimal" => 83,
+        "IntlBackslash" => 86,
+        "NumpadEnter" => 96,
+        "ControlRight" => 97,
+        "NumpadDivide" => 98,
+        "PrintScreen" => 99,
+        "AltRight" => 100,
+        "Home" => 102,
+        "ArrowUp" => 103,
+        "PageUp" => 104,
+        "ArrowLeft" => 105,
+        "ArrowRight" => 106,
+        "End" => 107,
+        "ArrowDown" => 108,
+        "PageDown" => 109,
+        "Insert" => 110,
+        "Delete" => 111,
+        "Pause" => 119,
+        "MetaLeft" => 125,
+        "MetaRight" => 126,
+        "ContextMenu" => 127,
+        _ => return None,
+    })
 }
 
 /// An audio file as mono 16-bit samples, and its rate
@@ -504,7 +677,7 @@ fn send(s: &mut Stream, mixer: &mut Mixer, pack: &Pack, bytes: u32, buf: &mut Ve
     protocol::write_memblock(&mut s.sock, s.channel, &raw, 0).is_ok() && s.sock.flush().is_ok()
 }
 
-fn run(pack: Pack, volume: u32, rx: Receiver<Cmd>, tx: Sender<Cmd>) {
+fn run(pack: Pack, volume: u32, release: bool, rx: Receiver<Cmd>, tx: Sender<Cmd>) {
     let mut mixer = Mixer::new(volume);
     let mut stream: Option<Stream> = None;
     let mut generation = 0u32;
@@ -513,9 +686,14 @@ fn run(pack: Pack, volume: u32, rx: Receiver<Cmd>, tx: Sender<Cmd>) {
     loop {
         let cmd = if stream.is_some() { rx.recv_timeout(IDLE) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) };
         match cmd {
-            Ok(Cmd::Key(code)) => {
-                mixer.play(pack.clip_for(code));
-                if stream.is_none() && failed_at.is_none_or(|t| t.elapsed() > RETRY) {
+            Ok(Cmd::Key(code, down)) => {
+                if !down && !release {
+                    continue;
+                }
+                let Some(clip) = pack.clip_for(code, down) else { continue };
+                mixer.play(clip);
+                // a release alone doesn't wake the sound server
+                if down && stream.is_none() && failed_at.is_none_or(|t| t.elapsed() > RETRY) {
                     generation = generation.wrapping_add(1);
                     match open(pack.rate, generation, tx.clone()) {
                         Ok((mut s, first)) => {
@@ -573,13 +751,17 @@ pub fn render_test(dir: &Path, out: &Path, text: &str, volume: u32) -> Result<St
     let gap = pack.rate as usize * 60 / (120 * 5); // 120 words a minute
     let mut mixer = Mixer::new(volume);
     let mut samples: Vec<i16> = Vec::new();
-    let mut chunk = vec![0i16; gap];
+    // each key held half the gap: down, then up
+    let mut chunk = vec![0i16; gap / 2];
     for c in text.chars() {
-        if let Some(code) = evdev_for(c) {
-            mixer.play(pack.clip_for(code));
+        let code = evdev_for(c);
+        for down in [true, false] {
+            if let Some(c) = code.and_then(|k| pack.clip_for(k, down)) {
+                mixer.play(c);
+            }
+            mixer.fill(&pack, &mut chunk);
+            samples.extend_from_slice(&chunk);
         }
-        mixer.fill(&pack, &mut chunk);
-        samples.extend_from_slice(&chunk);
     }
     while !mixer.voices.is_empty() {
         mixer.fill(&pack, &mut chunk);
@@ -587,9 +769,10 @@ pub fn render_test(dir: &Path, out: &Path, text: &str, volume: u32) -> Result<St
     }
     write_wav(out, pack.rate, &samples).map_err(|e| format!("{}: {e}", out.display()))?;
     Ok(format!(
-        "{}: {} clips, {} Hz, {:.1} MB decoded; wrote {:.2} s to {}",
+        "{}: {} clips{}, {} Hz, {:.1} MB decoded; wrote {:.2} s to {}",
         pack.name,
         pack.clips.len(),
+        if pack.has_release() { " with key-up sounds" } else { "" },
         pack.rate,
         pack.bytes() as f64 / 1e6,
         samples.len() as f64 / pack.rate as f64,
@@ -647,12 +830,14 @@ mod tests {
         .unwrap();
         let p = Pack::load(&d).unwrap();
         assert_eq!((p.name.as_str(), p.rate, p.clips.len()), ("Test", 1000, 2), "same range shares one clip");
-        let a = &p.clips[p.clip_for(30)];
+        let a = &p.clips[p.clip_for(30, true).unwrap()];
         assert_eq!((a.len(), a[0]), (50, 100));
-        assert_eq!(p.clip_for(30), p.clip_for(31));
-        assert_eq!(p.clips[p.clip_for(57)][0], 500);
+        assert_eq!(p.clip_for(30, true), p.clip_for(31, true));
+        assert_eq!(p.clips[p.clip_for(57, true).unwrap()][0], 500);
         // Enter is null: it gets a letter's sound
-        assert_eq!(p.clip_for(28), p.clip_for(30));
+        assert_eq!(p.clip_for(28, true), p.clip_for(30, true));
+        // classic packs have no release sounds
+        assert_eq!(p.clip_for(30, false), None);
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -664,9 +849,9 @@ mod tests {
         std::fs::write(d.join("config.json"), r#"{"key_define_type":"multi","defines":{"16":"a.wav","3675":"b.wav"}}"#).unwrap();
         let p = Pack::load(&d).unwrap();
         assert_eq!(p.rate, 1000);
-        assert_eq!(p.clips[p.clip_for(16)][0], 7);
+        assert_eq!(p.clips[p.clip_for(16, true).unwrap()][0], 7);
         // left Super, evdev 125, is 3675 to Mechvibes; its 2 kHz file comes out at 1 kHz
-        assert_eq!(p.clips[p.clip_for(125)].len(), 40);
+        assert_eq!(p.clips[p.clip_for(125, true).unwrap()].len(), 40);
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -676,18 +861,56 @@ mod tests {
         std::fs::write(d.join("config.json"), r#"{"defines":{"30":[0,10]}}"#).unwrap();
         assert!(Pack::load(&d).err().unwrap().contains("\"sound\""));
         std::fs::write(d.join("config.json"), r#"{"defines":{}}"#).unwrap();
-        assert!(Pack::load(&d).err().unwrap().contains("no sounds"));
+        assert!(Pack::load(&d).err().unwrap().contains("no keyboard sounds"));
+        // a mouse pack has nothing for the keyboard
+        std::fs::write(d.join("config.json"), r#"{"name":"m","audio_file":"a.wav","definitions":{"MouseLeft":{"timing":[[0,10]]}}}"#).unwrap();
+        assert!(Pack::load(&d).err().unwrap().contains("no keyboard sounds"));
+        std::fs::write(d.join("config.json"), r#"{"name":"m","audio_file":"../x.wav","definitions":{"KeyA":{"timing":[[0,10]]}}}"#).unwrap();
+        assert!(Pack::load(&d).err().unwrap().contains("outside"));
         let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
-    fn extended_keys_map_to_mechvibes_codes() {
-        assert_eq!(mechvibes_code(30), 30); // A
-        assert_eq!(mechvibes_code(57), 57); // Space
-        assert_eq!(mechvibes_code(88), 88); // F12
-        assert_eq!(mechvibes_code(103), 57416); // Up
-        assert_eq!(mechvibes_code(97), 3613); // right Ctrl
-        assert_eq!(mechvibes_code(111), 3667); // Delete
+    fn v2_pack_has_press_and_release() {
+        let d = tmp("v2");
+        ramp(&d.join("sound.wav"), 1000, 0, 1000);
+        ramp(&d.join("own.wav"), 1000, 900, 30);
+        std::fs::write(
+            d.join("config.json"),
+            r#"{"config_version":"2","name":"V2","definition_method":"single","audio_file":"sound.wav",
+                "definitions":{"KeyA":{"timing":[[100,150],[150,220]]},"Space":{"timing":[[500,600]]},
+                "Enter":{"audio_file":"own.wav"},"KeyQ":{"timing":[[0,1],[1,2],[2,3]]},"MouseLeft":{"timing":[[0,5]]}}}"#,
+        )
+        .unwrap();
+        let p = Pack::load(&d).unwrap();
+        let down = &p.clips[p.clip_for(30, true).unwrap()];
+        let up = &p.clips[p.clip_for(30, false).unwrap()];
+        assert_eq!((down.len(), down[0], up.len(), up[0]), (50, 100, 70, 150));
+        assert_eq!(p.clips[p.clip_for(57, true).unwrap()].len(), 100);
+        // Space has no release of its own: it borrows a letter's
+        assert_eq!(p.clip_for(57, false), p.clip_for(30, false));
+        // a key of its own file, untimed, plays all of it
+        assert_eq!(p.clips[p.clip_for(28, true).unwrap()], (900..930).collect::<Vec<i16>>());
+        // three segments play nothing of their own; Q falls back to A
+        assert_eq!(p.clip_for(16, true), p.clip_for(30, true));
+        assert!(p.has_release());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn key_names_map_to_evdev() {
+        for (name, code) in [
+            ("KeyA", 30), ("KeyQ", 16), ("KeyM", 50), ("Digit1", 2), ("Digit0", 11), ("F1", 59), ("F10", 68),
+            ("F11", 87), ("F12", 88), ("Space", 57), ("ArrowUp", 103), ("ControlRight", 97), ("NumpadEnter", 96),
+            ("MetaLeft", 125), ("Delete", 111),
+        ] {
+            assert_eq!(evdev_from_name(name), Some(code), "{name}");
+        }
+        assert_eq!(evdev_from_name("MouseLeft"), None);
+        assert_eq!(evdev_from_name("F13"), None);
+        assert_eq!(evdev_from_v1(57416), Some(103));
+        assert_eq!(evdev_from_v1(3613), Some(97));
+        assert_eq!(evdev_from_v1(30), Some(30));
         assert_eq!(evdev_for('a'), Some(30));
         assert_eq!(evdev_for('M'), Some(50));
         assert_eq!(evdev_for(' '), Some(57));
@@ -701,7 +924,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let rate = 48000;
         let (mut s, first) = open(rate, 1, tx).expect("open a stream");
-        let pack = Pack { name: String::new(), rate, clips: vec![vec![0; 10]], keys: HashMap::new(), common: vec![0] };
+        let pack = Pack { name: String::new(), rate, clips: vec![vec![0; 10]], press: HashMap::new(), release: HashMap::new(), common: vec![0] };
         let mut m = Mixer::new(0);
         let mut buf = Vec::new();
         assert!(send(&mut s, &mut m, &pack, first, &mut buf));
@@ -731,7 +954,8 @@ mod tests {
             name: String::new(),
             rate: 1000,
             clips: vec![vec![30000; 4], vec![-100; 2]],
-            keys: HashMap::new(),
+            press: HashMap::new(),
+            release: HashMap::new(),
             common: vec![0],
         };
         let mut m = Mixer::new(100);

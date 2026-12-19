@@ -71,10 +71,13 @@ fn watch(path: PathBuf, mut dev: Device, tx: Sender<Event>) {
             let shortcut_mod = is_shortcut_mod(key);
             let sent = match ev.value() {
                 1 => {
-                    crate::sound::key(key.code());
+                    crate::sound::key(key.code(), true);
                     tx.send(Event::Press { typed: typed(key), shortcut_mod })
                 }
-                0 => tx.send(Event::Release { shortcut_mod }),
+                0 => {
+                    crate::sound::key(key.code(), false);
+                    tx.send(Event::Release { shortcut_mod })
+                }
                 _ => Ok(()),
             };
             if sent.is_err() {

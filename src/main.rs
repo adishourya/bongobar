@@ -10,12 +10,14 @@ mod clock;
 mod critters;
 mod draw;
 mod extws;
+mod fetch;
 mod float;
 mod frame;
 mod hypr;
 mod ipc;
 mod keys;
 mod laptopkb;
+mod menu;
 mod notifs;
 mod panel;
 mod popup;
@@ -130,6 +132,9 @@ pub struct App {
     exit: bool,
     /// Switch sounds are on (sound.rs); kept in sounds.json
     sound_on: bool,
+    /// The pack picked from the menu (kept in sounds.json); else [sounds] pack
+    sound_pick: Option<String>,
+    pack_menu: Option<PackMenu>,
     sound_tx: Option<channel::Sender<sound::Msg>>,
 }
 
@@ -182,6 +187,18 @@ struct Tooltip {
     dirty: bool,
 }
 
+/// The sound pack menu, opened from a floating tabby's speaker
+struct PackMenu {
+    panel: Panel,
+    /// The floater it came from
+    from: String,
+    items: Vec<menu::Item>,
+    hover: Option<usize>,
+    /// The pointer has been over it (leaving then closes it)
+    entered: bool,
+    dirty: bool,
+}
+
 /// One edge of the frame
 struct FrameSurf {
     panel: Panel,
@@ -221,6 +238,7 @@ enum Surf {
     Toasts,
     Centre,
     Floater(usize),
+    Menu,
     /// A bar's, one of its edges
     Frame(usize, usize),
 }
@@ -242,6 +260,8 @@ impl App {
             Some(Surf::Toasts)
         } else if self.centre.as_ref().is_some_and(|p| p.panel.surface() == s) {
             Some(Surf::Centre)
+        } else if self.pack_menu.as_ref().is_some_and(|m| m.panel.surface() == s) {
+            Some(Surf::Menu)
         } else {
             self.floaters.iter().position(|f| f.panel.surface() == s).map(Surf::Floater)
         }
@@ -251,7 +271,7 @@ impl App {
         match which {
             Surf::Toasts => self.toasts.as_mut(),
             Surf::Centre => self.centre.as_mut(),
-            Surf::Bar(_) | Surf::Tooltip(_) | Surf::Floater(_) | Surf::Frame(..) => None,
+            Surf::Bar(_) | Surf::Tooltip(_) | Surf::Floater(_) | Surf::Menu | Surf::Frame(..) => None,
         }
     }
 
@@ -587,12 +607,25 @@ impl App {
             ["panel", "close"] => self.open_centre(false),
             ["dnd"] => self.toggle_dnd(),
             ["clear"] => self.clear_notifs(),
+            ["sound", "pack", p] => {
+                return self.pick_pack(Some(p.to_string())).map_or_else(|e| format!("error: {e}"), |_| "on".into());
+            }
+            ["sound", "packs"] => {
+                let playing = self.sound_on.then(|| sound::find(self.sound_pack()).ok()).flatten();
+                let lines: Vec<String> = sound::pack_names()
+                    .into_iter()
+                    .map(|(p, name)| {
+                        let mark = if playing.as_ref().is_some_and(|d| d.ends_with(&p)) { "\t(playing)" } else { "" };
+                        format!("{p}\t{name}{mark}")
+                    })
+                    .collect();
+                return if lines.is_empty() { format!("no packs in {}", sound::sounds_dir().display()) } else { lines.join("\n") };
+            }
             ["sound", what @ ..] if what.len() <= 1 => {
                 let on = match what.first().copied() {
                     None | Some("toggle") => !self.sound_on,
                     Some("on") => true,
                     Some("off") => false,
-                    Some("packs") => return sound::packs().join("\n"),
                     Some(_) => return format!("error: {}", ipc::HELP),
                 };
                 return self.set_sound(on).map_or_else(|e| format!("error: {e}"), |_| if self.sound_on { "on" } else { "off" }.into());
@@ -860,9 +893,9 @@ impl App {
     fn set_sound(&mut self, on: bool) -> Result<(), String> {
         let was = self.sound_on;
         let res = if on {
-            sound::find(&self.theme.sound_pack).map(|dir| {
+            sound::find(self.sound_pack()).map(|dir| {
                 if let Some(tx) = &self.sound_tx {
-                    sound::start(dir, self.theme.sound_volume, tx.clone());
+                    sound::start(dir, self.theme.sound_volume, self.theme.sound_release, tx.clone());
                 }
             })
         } else {
@@ -871,10 +904,115 @@ impl App {
         };
         self.sound_on = on && res.is_ok();
         if self.sound_on != was {
-            sound::save_on(self.sound_on);
             self.floaters.iter_mut().for_each(|f| f.dirty = true);
         }
+        self.save_sound();
         res
+    }
+
+    fn save_sound(&self) {
+        sound::save_state(&sound::State { on: self.sound_on, pack: self.sound_pick.clone() });
+    }
+
+    /// The pack to play: the one picked from the menu while it's installed, else the config's
+    fn sound_pack(&self) -> &str {
+        match &self.sound_pick {
+            Some(p) if sound::sounds_dir().join(p).join("config.json").is_file() => p,
+            _ => &self.theme.sound_pack,
+        }
+    }
+
+    /// Plays a pack (a folder name), or turns sound off for None; remembered across restarts
+    fn pick_pack(&mut self, pack: Option<String>) -> Result<(), String> {
+        let Some(p) = pack else { return self.set_sound(false) };
+        if !sound::sounds_dir().join(&p).join("config.json").is_file() {
+            return Err(format!("no sound pack \"{p}\" (ipc sound packs)"));
+        }
+        self.sound_pick = Some(p);
+        self.set_sound(true)
+    }
+
+    /// Starts downloading the packs [sounds] download lists that aren't installed
+    fn fetch_packs(&mut self) {
+        match fetch::wanted(&self.theme.sound_download) {
+            Ok(w) => {
+                let w = fetch::missing(w);
+                if let (false, Some(tx)) = (w.is_empty(), &self.sound_tx) {
+                    eprintln!("bongobar: downloading {} sound pack(s)", w.len());
+                    fetch::start(w, tx.clone());
+                }
+            }
+            Err(e) => self.toast("Sound packs not downloaded", e, "bongobar-fetch"),
+        }
+    }
+
+    fn open_pack_menu(&mut self, i: usize) {
+        let f = &self.floaters[i];
+        if self.pack_menu.as_ref().is_some_and(|m| m.from == f.id) {
+            self.pack_menu = None;
+            return;
+        }
+        let items = menu::items(sound::pack_names());
+        let s = f.panel.scale();
+        let (w, h) = menu::size(&mut self.text, s, self.theme.text_size, &items);
+        let (bx, by, br) = float::button(f.size as f32, float::FHit::Sound).unwrap_or((0.0, 0.0, 0.0));
+        let x = (f.x + (bx + br) as f64 - w as f64).max(0.0).round() as i32;
+        let y = (f.y + (by + br) as f64 + 4.0).round() as i32;
+        let out = self.displays().into_iter().find(|d| d.0 == f.output).map(|d| d.1);
+        let mut panel = Panel::new_on(
+            &self.g,
+            &self.qh,
+            panel::Spec {
+                namespace: "bongobar-menu",
+                layer: Layer::Overlay,
+                anchor: Anchor::TOP | Anchor::LEFT,
+                size: (w, h),
+                exclusive: -1,
+                margin: (y, 0, 0, x),
+                keyboard: KeyboardInteractivity::None,
+            },
+            out.as_ref(),
+        );
+        panel.scale120 = f.panel.scale120;
+        self.pack_menu = Some(PackMenu { panel, from: f.id.clone(), items, hover: None, entered: false, dirty: true });
+    }
+
+    /// The item playing: a pack, or Off
+    fn menu_current(&self, items: &[menu::Item]) -> Option<usize> {
+        if !self.sound_on {
+            return Some(0);
+        }
+        let playing = sound::find(self.sound_pack()).ok()?;
+        let folder = playing.file_name()?.to_str()?;
+        items.iter().position(|it| it.pack.as_deref() == Some(folder))
+    }
+
+    fn menu_pointer(&mut self, ev: &PointerEvent) {
+        let Some(m) = self.pack_menu.as_mut() else { return };
+        match ev.kind {
+            PointerEventKind::Leave { .. } => {
+                if m.entered {
+                    self.pack_menu = None;
+                }
+                return;
+            }
+            PointerEventKind::Enter { .. } => m.entered = true,
+            _ => {}
+        }
+        let hover = menu::hit(&m.items, ev.position.1 as f32);
+        if hover != m.hover {
+            m.hover = hover;
+            m.dirty = true;
+        }
+        if let PointerEventKind::Press { button: BTN_LEFT, .. } = ev.kind
+            && let Some(i) = hover
+        {
+            let pack = m.items[i].pack.clone();
+            self.pack_menu = None;
+            if let Err(e) = self.pick_pack(pack) {
+                self.toast("Switch sounds off", e, "bongobar-sound");
+            }
+        }
     }
 
     fn sound_msg(&mut self, m: sound::Msg) {
@@ -885,6 +1023,18 @@ impl App {
                 let _ = self.set_sound(false);
                 self.toast("Switch sounds off", e, "bongobar-sound");
             }
+            sound::Msg::Fetched(got, failed) => {
+                for f in &failed {
+                    eprintln!("bongobar: sound pack download: {f}");
+                }
+                if !got.is_empty() {
+                    eprintln!("bongobar: downloaded sound packs: {}", got.join(", "));
+                    self.toast("Sound packs downloaded", format!("{} (right-click the speaker to pick)", got.join(", ")), "bongobar-fetch");
+                }
+                if !failed.is_empty() {
+                    self.toast("Sound packs not downloaded", failed.join("; "), "bongobar-fetch-failed");
+                }
+            }
         }
     }
 
@@ -894,12 +1044,20 @@ impl App {
             return;
         }
         let old = std::mem::replace(&mut self.theme, t);
-        if self.sound_on && self.theme.sound_pack != old.sound_pack {
+        // a pack set in the config wins over the menu's
+        if self.theme.sound_pack != old.sound_pack {
+            self.sound_pick = None;
+            self.save_sound();
+        }
+        if self.sound_on && (self.theme.sound_pack != old.sound_pack || self.theme.sound_release != old.sound_release) {
             if let Err(e) = self.set_sound(true) {
                 self.toast("Switch sounds off", e, "bongobar-sound");
             }
         } else if self.theme.sound_volume != old.sound_volume {
             sound::set_volume(self.theme.sound_volume);
+        }
+        if self.theme.sound_download != old.sound_download {
+            self.fetch_packs();
         }
         let t = &self.theme;
         if t.font != old.font {
@@ -1214,6 +1372,16 @@ impl App {
                 bar::draw_tooltip(&mut ctx, w, h, &p.text);
                 p.panel.present(&self.g.shm);
             }
+        }
+        if self.pack_menu.as_ref().is_some_and(|m| m.dirty && m.panel.configured) {
+            let current = self.pack_menu.as_ref().and_then(|m| self.menu_current(&m.items));
+            let m = self.pack_menu.as_mut().unwrap();
+            m.dirty = false;
+            let (s, w, h) = (m.panel.scale(), m.panel.w as f32, m.panel.h as f32);
+            let pm = m.panel.canvas();
+            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
+            menu::draw(&mut ctx, w, h, &m.items, current, m.hover);
+            m.panel.present(&self.g.shm);
         }
     }
 
@@ -1571,6 +1739,8 @@ fn main() {
         ws_timer: None,
         exit: false,
         sound_on: false,
+        sound_pick: None,
+        pack_menu: None,
         sound_tx: None,
     };
     if let Ok(mut st) = app.notifs.lock() {
@@ -1663,11 +1833,14 @@ fn main() {
             }
         })
         .expect("sound channel");
-    if sound::load_on()
+    let st = sound::load_state();
+    app.sound_pick = st.pack;
+    if st.on
         && let Err(e) = app.set_sound(true)
     {
         app.toast("Switch sounds off", e, "bongobar-sound");
     }
+    app.fetch_packs();
 
     let (key_tx, key_rx) = channel::channel::<keys::Msg>();
     if !keys::start(key_tx) {
@@ -1677,6 +1850,8 @@ fn main() {
         .insert_source(key_rx, move |ev, _, app| {
             match ev {
                 ChanEvent::Msg(keys::Msg::Press) => {
+                    // typing puts the pack menu away
+                    app.pack_menu = None;
                     let now = app.secs();
                     app.mood.press(now, app.critters.wpm);
                 }
@@ -1773,6 +1948,8 @@ impl LayerShellHandler for App {
             self.centre = None;
         } else if self.toasts.as_ref().is_some_and(|p| &p.panel.layer == layer) {
             self.toasts = None;
+        } else if self.pack_menu.as_ref().is_some_and(|m| &m.panel.layer == layer) {
+            self.pack_menu = None;
         } else {
             self.floaters.retain(|f| &f.panel.layer != layer);
         }
@@ -1815,6 +1992,12 @@ impl LayerShellHandler for App {
                 p.panel.configured = true;
                 p.dirty = true;
             }
+        }
+        if let Some(m) = self.pack_menu.as_mut().filter(|m| &m.panel.layer == layer) {
+            (m.panel.w, m.panel.h) = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
+            m.panel.configured = true;
+            m.dirty = true;
+            return;
         }
         if let Some(f) = self.floaters.iter_mut().find(|f| &f.panel.layer == layer) {
             if cfg.new_size.0 > 0 {
@@ -1863,6 +2046,7 @@ impl PointerHandler for App {
                 Some(Surf::Bar(i)) => self.bar_pointer(i, ev),
                 Some(w @ (Surf::Toasts | Surf::Centre)) => self.popup_pointer(w, ev),
                 Some(Surf::Floater(i)) => self.floater_pointer(i, ev),
+                Some(Surf::Menu) => self.menu_pointer(ev),
                 Some(Surf::Tooltip(_) | Surf::Frame(..)) | None => {}
             }
         }
@@ -2033,7 +2217,14 @@ impl App {
             _ => {}
         }
         let f = &mut self.floaters[i];
+        if let PointerEventKind::Press { button: BTN_RIGHT, .. } = ev.kind
+            && hover == Some(float::FHit::Sound)
+        {
+            self.open_pack_menu(i);
+            return;
+        }
         let PointerEventKind::Press { button: BTN_LEFT, .. } = ev.kind else { return };
+        self.pack_menu = None;
         let (id, size) = (f.id.clone(), f.size);
         match hover {
             Some(float::FHit::Body) => f.drag = Some(Drag::Move { gx: px, gy: py }),

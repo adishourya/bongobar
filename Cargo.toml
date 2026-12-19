@@ -17,7 +17,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }
 zbus = "5"
 pulseaudio = "0.3"
-symphonia = { version = "0.6", default-features = false, features = ["ogg", "vorbis", "wav", "pcm", "mp3"] }
+symphonia = { version = "0.6", default-features = false, features = ["ogg", "vorbis", "wav", "pcm", "mp3", "flac"] }
 
 [profile.release]
 lto = true
