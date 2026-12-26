@@ -27,6 +27,10 @@ over it.
   the NixOS logo, or your own .svg/.png). Switching animates: the slots slide, grow and change
   colour. `[workspaces]` in the example config has looks to copy: dashes (the default), dots,
   numbers on a pill, Pac-Man, NixOS.
+  Under Hyprland each display's workspaces sit in a pill of their own, labelled with the display's
+  name, as the workspace rules assign them (`split`); the pills are equally long.
+- **Focused window** (`window` in `[layout]`, off by default): its program's name, from its
+  `.desktop` file. Hyprland only, on a bar at the top or bottom.
 - **Clock** (centre by default): any `date` format; hover for the date.
 - **Right by default:** the docked tabby with words per minute, Wi-Fi, battery and the bell.
 - **Laptop keyboard switch** (`laptop_keyboard` in `[layout]`, off by default): shown while an
@@ -90,7 +94,7 @@ bongobar ipc sound [on|off|toggle|packs|pack <folder>]
 bongobar ipc critters [dock|float|toggle|list]
 bongobar ipc critter add [display]
 bongobar ipc critter move <id> <display>
-bongobar --snapshot out.png [clock|wifi|battery|notifs|cat|<workspace>]
+bongobar --snapshot out.png [clock|wifi|battery|notifs|cat|displays|<workspace>]
                              draw the bar and the popups to PNGs, without Wayland
 ```
 

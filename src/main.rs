@@ -13,6 +13,7 @@ mod extws;
 mod fetch;
 mod float;
 mod frame;
+mod appname;
 mod hypr;
 mod ipc;
 mod keys;
@@ -102,6 +103,8 @@ pub struct App {
     /// What every bar shows; each sets its own monitor's workspace in it while drawing
     model: bar::Model,
     ws_dirty: bool,
+    /// The focused window's class
+    app_class: String,
     hypr_buf: Vec<u8>,
     /// Running under Hyprland: workspaces and the pointer come from its sockets
     hyprland: bool,
@@ -1177,6 +1180,15 @@ impl App {
         }
     }
 
+    /// The focused window's class: the bars show its program's name
+    fn set_app(&mut self, class: String) {
+        self.model.app = Some(appname::of(&class));
+        self.app_class = class;
+        if self.theme.has(theme::Module::Window) {
+            self.bars_dirty();
+        }
+    }
+
     /// The slots shown, 1 up to the highest in use or always shown; the same on every bar
     fn ws_last(&self) -> i32 {
         let ws = &self.model.ws;
@@ -1492,7 +1504,8 @@ fn icon_font(t: &theme::Theme) -> Option<draw::Text> {
 }
 
 /// `bongobar --snapshot out.png [hover]`: draws the bar offscreen with live data and writes a PNG,
-/// without connecting to Wayland. For checking the look without touching the desktop.
+/// without connecting to Wayland. For checking the look without touching the desktop. With hover
+/// "displays" it makes up a second display holding workspaces 6 to 10.
 fn snapshot(path: &str, hover: Option<&str>) {
     let theme = theme::Theme::load().unwrap_or_else(|e| {
         eprintln!("bongobar: {e}");
@@ -1505,7 +1518,13 @@ fn snapshot(path: &str, hover: Option<&str>) {
         time: clock::format(theme.time_format()),
         date: clock::format(&theme.date_format),
         // the live ones under Hyprland, else a sample: on 2, windows on 1, 2 and 4
-        ws: hypr::workspaces().unwrap_or(hypr::Workspaces { occupied: vec![1, 2, 4], active: 2, per_monitor: Vec::new() }),
+        ws: hypr::workspaces().filter(|_| hover != Some("displays")).unwrap_or_else(|| hypr::Workspaces {
+            occupied: vec![1, 2, 4, 7],
+            active: 2,
+            per_monitor: Vec::new(),
+            homes: (1..=10).map(|i| (i, if i < 6 { "eDP-1" } else { "HDMI-A-1" }.to_string())).collect(),
+        }),
+        app: Some(appname::of(&hypr::active_class())),
         battery: sys::battery(),
         ssid: if matches!(net, sys::Net::Wifi(_)) { sys::ssid() } else { None },
         net,
@@ -1513,7 +1532,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
         dnd: false,
         docked: 1,
         floating_on: Vec::new(),
-        here: String::new(),
+        here: "eDP-1".into(),
         tabby: Some(tabby::Pose::still((tabby::Row::Type, 3))),
         paw: art::Paw::Left,
         wpm: 64,
@@ -1550,7 +1569,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
     // One switch, workspace 2 to 4, at five moments of its animation: one bar per row (one per
     // column on a side bar), from the bar's start to past the workspaces
     {
-        let (a, b) = (model.ws.clone(), hypr::Workspaces { occupied: model.ws.occupied.clone(), active: 4, per_monitor: Vec::new() });
+        let (a, b) = (model.ws.clone(), hypr::Workspaces { active: 4, ..model.ws.clone() });
         let last = a.occupied.iter().copied().chain([a.active, 4]).max().unwrap_or(1).max(theme.ws.shown);
         let mut anim = wsanim::Anim::new(1.0);
         for (ws, at) in [(&a, 0.0), (&b, 10.0)] {
@@ -1558,7 +1577,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
                 anim.set(id, theme.ws.target(wsanim::state(ws, id), id), at);
             }
         }
-        let cut = 520.0_f32.min(len);
+        let cut = 820.0_f32.min(len);
         let (cw, ch) = if theme.vertical() { (w, cut) } else { (cut, h) };
         let steps = [0.0, 0.25, 0.5, 0.75, 1.0];
         let (sw, sh) = if theme.vertical() { (cw * 5.0, ch) } else { (cw, ch * 5.0) };
@@ -1725,6 +1744,7 @@ fn main() {
         bars: Vec::new(),
         model: bar::Model::default(),
         ws_dirty: true,
+        app_class: String::new(),
         hypr_buf: Vec::new(),
         hyprland,
         laptop_kb: laptopkb::LaptopKb::default(),
@@ -1796,6 +1816,7 @@ fn main() {
 
     match if app.hyprland { hypr::events() } else { Err(std::io::Error::other("not Hyprland")) } {
         Ok(stream) => {
+            app.set_app(hypr::active_class());
             handle
                 .insert_source(Generic::new(stream, Interest::READ, Mode::Level), |_, stream, app| {
                     use std::io::Read;
@@ -1816,6 +1837,12 @@ fn main() {
                     for line in hypr::take_lines(&mut app.hypr_buf) {
                         if hypr::affects_workspaces(&line) {
                             app.ws_dirty = true;
+                        }
+                        // titles change often; the program seldom
+                        if let Some(class) = hypr::activated_class(&line)
+                            && class != app.app_class
+                        {
+                            app.set_app(class.to_string());
                         }
                     }
                     Ok(PostAction::Continue)

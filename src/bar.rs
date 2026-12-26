@@ -17,6 +17,8 @@ pub struct Model {
     pub time: String,
     pub date: String,
     pub ws: crate::hypr::Workspaces,
+    /// The focused window's program: empty with none focused, None where it can't be known
+    pub app: Option<String>,
     pub battery: Option<crate::sys::Battery>,
     pub net: crate::sys::Net,
     /// Asked for when the pointer first rests on the wifi icon
@@ -170,19 +172,6 @@ impl Ctx<'_> {
             }
         });
     }
-
-    pub fn poly(&mut self, pts: &[(f32, f32)], c: Rgba) {
-        self.fill(c, |pb, s| {
-            for (i, (x, y)) in pts.iter().enumerate() {
-                if i == 0 {
-                    pb.move_to(x * s, y * s);
-                } else {
-                    pb.line_to(x * s, y * s);
-                }
-            }
-            pb.close();
-        });
-    }
 }
 
 /// The items of each section, as the layout has them
@@ -268,6 +257,7 @@ fn item(c: &mut Ctx, md: Module, m: &Model, hover: Option<Hit>, x: f32, hits: &m
         Module::Battery => battery_item(c, m, hover, x, hits),
         Module::Notifications => notifications(c, m, hover, x, hits),
         Module::LaptopKeyboard => laptop_kb_item(c, m, hover, x, hits),
+        Module::Window => window(c, m, x),
     }
 }
 
@@ -326,6 +316,19 @@ fn clock(c: &mut Ctx, m: &Model, hover: Option<Hit>, x: f32, hits: &mut Hits) ->
     tw + 2.0 * pad
 }
 
+/// The focused window's program name, in a slot of fixed width so the items beside it stay put
+fn window(c: &mut Ctx, m: &Model, x: f32) -> f32 {
+    let Some(app) = &m.app else { return 0.0 };
+    let t = c.theme;
+    let pad = 6.0;
+    if !c.dry && !app.is_empty() {
+        let s = c.s;
+        let name = c.text.ellipsize(app, t.window_size * s, (t.window_w - 2.0 * pad) * s);
+        c.text(&name, x + pad, 0.0, t.height as f32, t.window_size, t.window);
+    }
+    t.window_w
+}
+
 /// A bell, with a dot when something is waiting; crossed out in do-not-disturb
 fn notifications(c: &mut Ctx, m: &Model, hover: Option<Hit>, x: f32, hits: &mut Hits) -> f32 {
     let t = c.theme;
@@ -346,14 +349,14 @@ fn notifications(c: &mut Ctx, m: &Model, hover: Option<Hit>, x: f32, hits: &mut 
     bw
 }
 
-/// An outline filled to the charge, the percentage beside it; nothing without a battery
+/// The battery icon, the percentage beside it; nothing without a battery
 fn battery_item(c: &mut Ctx, m: &Model, hover: Option<Hit>, x: f32, hits: &mut Hits) -> f32 {
     let Some(b) = &m.battery else { return 0.0 };
     let t = c.theme;
     let h = t.height as f32;
     let label = if t.bat_percent { format!("{}%", b.percent) } else { String::new() };
     let lw = if label.is_empty() { -6.0 } else { c.text_w(&label, t.text_size) };
-    let iw = 22.0;
+    let iw = BATTERY_W;
     let bw = iw + 6.0 + lw + 16.0;
     hover_pill(c, hover == Some(Hit::Battery), x, bw);
     let col = battery_colour(t, b);
@@ -508,24 +511,19 @@ fn ethernet(c: &mut Ctx, cx: f32, cy: f32, col: Rgba) {
     c.rounded(cx - 2.5, cy + 3.0, 5.0, 3.0, 0.5, col);
 }
 
-/// The battery outline with its fill, left edge at x, centred on cy; a bolt while charging
+/// The battery icon's size: the body and the terminal
+const BATTERY_W: f32 = 28.0;
+const BATTERY_H: f32 = 14.0;
+
+/// The battery icon, left edge at x, centred on cy
 fn battery(c: &mut Ctx, x: f32, cy: f32, b: &crate::sys::Battery, col: Rgba) {
-    let (w, h) = (20.0, 11.0);
-    let top = cy - h / 2.0;
-    c.rounded(x, top, w, h, 3.0, col);
-    let bg = c.theme.bg;
-    c.rounded(x + 1.5, top + 1.5, w - 3.0, h - 3.0, 2.0, bg);
-    c.rounded(x + w + 0.5, cy - 2.5, 2.0, 5.0, 1.0, col);
-    let fill = (w - 5.0) * b.percent.min(100) as f32 / 100.0;
-    if fill > 0.5 {
-        c.rounded(x + 2.5, top + 2.5, fill, h - 5.0, 1.2, col);
+    if c.dry {
+        return;
     }
-    if b.charging {
-        let bx = x + w / 2.0;
-        let pts = [(bx + 1.0, top - 1.0), (bx - 3.5, cy + 0.8), (bx - 0.2, cy + 0.8), (bx - 1.0, top + h + 1.0), (bx + 3.5, cy - 0.8), (bx + 0.2, cy - 0.8)];
-        // outline the bolt in the bar colour so it reads over the fill
-        c.poly(&pts.map(|(px, py)| (px + (px - bx) * 0.25, py + (py - cy) * 0.15)), bg);
-        c.poly(&pts, col);
+    let s = c.s;
+    let (w, h) = ((BATTERY_W * s).round() as u32, (BATTERY_H * s).round() as u32);
+    if let Some(pm) = c.art.battery(w, h, b.percent, b.charging, col) {
+        crate::art::blit(c.pm, pm, (x * s).round() as i32, (cy * s - h as f32 / 2.0).round() as i32);
     }
 }
 
@@ -547,59 +545,119 @@ fn workspaces(c: &mut Ctx, m: &Model, hover: Option<Hit>, x0: f32, hits: &mut Hi
     strip(c, m, hover, x0, hits, false)
 }
 
-/// One slot per workspace, along the bar from `start`: each a rounded rectangle and a label, in
-/// the look of its state (active, occupied, empty), part way through a change while it animates.
-/// A slot takes its shape's length or its label's, whichever is longer, plus the spacing.
-fn strip(c: &mut Ctx, m: &Model, hover: Option<Hit>, start: f32, hits: &mut Hits, vertical: bool) -> f32 {
+/// Workspace `id`'s slot as it is now, and how much of the bar it takes: its shape's length or its
+/// label's, whichever is longer, plus the spacing
+fn ws_slot(c: &mut Ctx, m: &Model, id: i32, vertical: bool) -> (crate::wsanim::Slot, f32) {
     use crate::wsanim::{state, Look, Slot};
+    let ws = &c.theme.ws;
+    let slot = m.ws_slots.get(id as usize - 1).cloned().unwrap_or_else(|| Slot::still(ws.target(state(&m.ws, id), id)));
+    let label_w = |c: &mut Ctx, l: &Look| label_extent(c, &l.label, id, l.label_size, vertical);
+    let (lw0, lw1) = (label_w(c, &slot.from), label_w(c, &slot.to));
+    let ext = slot.now().length.max(lw0 + (lw1 - lw0) * slot.t) + ws.spacing;
+    (slot, ext)
+}
+
+/// The workspaces along the bar from `start`: with `workspaces.split`, a pill per display, all the
+/// same length, each with the display's name and its own workspaces; else one plain run of slots
+fn strip(c: &mut Ctx, m: &Model, hover: Option<Hit>, start: f32, hits: &mut Hits, vertical: bool) -> f32 {
+    const PAD: f32 = 10.0;
+    const LABEL_GAP: f32 = 6.0;
+    const PILL_GAP: f32 = 8.0;
+    let t = c.theme;
+    let last = m.ws.occupied.iter().copied().chain([m.ws.active]).max().unwrap_or(1).max(t.ws.shown);
+    let groups = if t.ws.split.is_some() { m.ws.groups(last) } else { Vec::new() };
+    let mut p = start;
+    let Some(pill) = t.ws.split.filter(|_| !groups.is_empty()) else {
+        for id in 1..=last {
+            p += slot(c, m, hover, id, p, hits, vertical);
+        }
+        hits.items.insert(0, (Hit::Workspaces, start, p));
+        return p - start;
+    };
+
+    let cross = if vertical { t.width } else { t.height } as f32;
+    let thick = if vertical { cross - 6.0 } else { (cross - 12.0).max(cross * 0.6) };
+    // the name's size (shrunk to fit across a side bar) and the room it takes along the bar
+    let size = t.ws.split_label;
+    let names: Vec<(f32, f32)> = groups
+        .iter()
+        .map(|(name, _)| {
+            let w = c.text_w(name, size);
+            let px = if vertical { size * ((thick - 4.0) / w).min(1.0) } else { size };
+            (px, w * px / size)
+        })
+        .collect();
+    let label = if vertical { size * 1.4 } else { names.iter().fold(0.0, |a, n| n.1.max(a)) };
+    let runs: Vec<f32> = groups.iter().map(|(_, ids)| ids.iter().map(|id| ws_slot(c, m, *id, vertical).1).sum()).collect();
+    let run = runs.iter().copied().fold(0.0, f32::max);
+    // the slots carry half their spacing at the ends already
+    let len = PAD + label + LABEL_GAP + run + (PAD - t.ws.spacing / 2.0).max(0.0);
+    for (i, (name, ids)) in groups.iter().enumerate() {
+        if i > 0 {
+            p += PILL_GAP;
+        }
+        let across = (cross - thick) / 2.0;
+        let col = if *name == m.here { t.fg } else { t.fg_dim };
+        let (px, w) = names[i];
+        if vertical {
+            c.rounded(across, p, thick, len, (thick / 2.0).min(14.0), pill);
+            c.text(name, (cross - w) / 2.0, p + PAD, label, px, col);
+        } else {
+            c.rounded(p, across, len, thick, thick / 2.0, pill);
+            c.text(name, p + PAD, 0.0, cross, px, col);
+        }
+        let mut at = p + PAD + label + LABEL_GAP + (run - runs[i]) / 2.0;
+        for id in ids {
+            at += slot(c, m, hover, *id, at, hits, vertical);
+        }
+        p += len;
+    }
+    hits.items.insert(0, (Hit::Workspaces, start, p));
+    p - start
+}
+
+/// One workspace's slot at `p`: a rounded rectangle and a label, in the look of its state (active,
+/// occupied, empty), part way through a change while it animates. Returns its extent.
+fn slot(c: &mut Ctx, m: &Model, hover: Option<Hit>, id: i32, p: f32, hits: &mut Hits, vertical: bool) -> f32 {
     let t = c.theme;
     let ws = &t.ws;
     let cross = if vertical { t.width } else { t.height } as f32;
     // (along, across) to (x, y)
     let xy = |a: f32, b: f32| if vertical { (b, a) } else { (a, b) };
-    let last = m.ws.occupied.iter().copied().chain([m.ws.active]).max().unwrap_or(1).max(ws.shown);
-    let mut p = start;
-    for id in 1..=last {
-        let slot = m.ws_slots.get(id as usize - 1).cloned().unwrap_or_else(|| Slot::still(ws.target(state(&m.ws, id), id)));
-        let look = slot.now();
-        let label_w = |c: &mut Ctx, l: &Look| label_extent(c, &l.label, id, l.label_size, vertical);
-        let (lw0, lw1) = (label_w(c, &slot.from), label_w(c, &slot.to));
-        let lw = lw0 + (lw1 - lw0) * slot.t;
-        let ext = look.length.max(lw) + ws.spacing;
-        let mid = p + ext / 2.0;
-        let cc = cross / 2.0;
-        if hover == Some(Hit::Workspace(id))
-            && let Some(col) = ws.hover
-        {
-            let across = if vertical { (t.height as f32 - 12.0).min(cross - 8.0) } else { cross - 12.0 }.max(4.0);
-            let (x, y) = xy(p + 1.0, cc - across / 2.0);
-            let (w, h) = xy(ext - 2.0, across);
-            c.rounded(x, y, w, h, across / 2.0, col);
-        }
-        if look.colour.3 > 0 && look.length > 0.0 && look.thickness > 0.0 {
-            let (w, h) = xy(look.length, look.thickness);
-            let (x, y) = xy(mid - look.length / 2.0, cc - look.thickness / 2.0);
-            let r = look.radius.min(w.min(h) / 2.0);
-            if look.outline > 0.0 {
-                c.rounded_ring(x, y, w, h, r, look.outline, look.colour);
-            } else {
-                c.rounded(x, y, w, h, r, look.colour);
-            }
-        }
-        let (lx, ly) = xy(mid, cc);
-        if slot.from.label == slot.to.label {
-            ws_icon(c, &look.label, id, lx, ly, look.label_size, look.label_colour, m.paw);
-        } else {
-            // a new label fades in over the old one fading out
-            let fade = |col: Rgba, a: f32| Rgba(col.0, col.1, col.2, (col.3 as f32 * a).round() as u8);
-            ws_icon(c, &slot.from.label, id, lx, ly, look.label_size, fade(look.label_colour, 1.0 - slot.t), m.paw);
-            ws_icon(c, &slot.to.label, id, lx, ly, look.label_size, fade(look.label_colour, slot.t), m.paw);
-        }
-        hits.items.push((Hit::Workspace(id), p, p + ext));
-        p += ext;
+    let (slot, ext) = ws_slot(c, m, id, vertical);
+    let look = slot.now();
+    let mid = p + ext / 2.0;
+    let cc = cross / 2.0;
+    if hover == Some(Hit::Workspace(id))
+        && let Some(col) = ws.hover
+    {
+        let inset = if ws.split.is_some() { 20.0 } else { 12.0 };
+        let across = if vertical { (t.height as f32 - 12.0).min(cross - 8.0) } else { cross - inset }.max(4.0);
+        let (x, y) = xy(p + 1.0, cc - across / 2.0);
+        let (w, h) = xy(ext - 2.0, across);
+        c.rounded(x, y, w, h, across / 2.0, col);
     }
-    hits.items.insert(0, (Hit::Workspaces, start, p));
-    p - start
+    if look.colour.3 > 0 && look.length > 0.0 && look.thickness > 0.0 {
+        let (w, h) = xy(look.length, look.thickness);
+        let (x, y) = xy(mid - look.length / 2.0, cc - look.thickness / 2.0);
+        let r = look.radius.min(w.min(h) / 2.0);
+        if look.outline > 0.0 {
+            c.rounded_ring(x, y, w, h, r, look.outline, look.colour);
+        } else {
+            c.rounded(x, y, w, h, r, look.colour);
+        }
+    }
+    let (lx, ly) = xy(mid, cc);
+    if slot.from.label == slot.to.label {
+        ws_icon(c, &look.label, id, lx, ly, look.label_size, look.label_colour, m.paw);
+    } else {
+        // a new label fades in over the old one fading out
+        let fade = |col: Rgba, a: f32| Rgba(col.0, col.1, col.2, (col.3 as f32 * a).round() as u8);
+        ws_icon(c, &slot.from.label, id, lx, ly, look.label_size, fade(look.label_colour, 1.0 - slot.t), m.paw);
+        ws_icon(c, &slot.to.label, id, lx, ly, look.label_size, fade(look.label_colour, slot.t), m.paw);
+    }
+    hits.items.push((Hit::Workspace(id), p, p + ext));
+    ext
 }
 
 /// How much room a label takes along the bar
@@ -760,6 +818,8 @@ fn item_v(c: &mut Ctx, md: Module, m: &Model, hover: Option<Hit>, y: f32, hits: 
     let w = c.theme.width as f32;
     let (hit, h) = match md {
         Module::Workspaces => return workspaces_v(c, m, hover, y, hits),
+        // a name has no room across a side bar
+        Module::Window => return 0.0,
         Module::Clock => (Hit::Clock, clock_v(c, m, hover, y)),
         Module::Critters => (Hit::Cat, critters_v(c, m, hover, y)),
         Module::Wifi => {
@@ -801,7 +861,7 @@ fn item_v(c: &mut Ctx, md: Module, m: &Model, hover: Option<Hit>, y: f32, hits: 
             let label = if t.bat_percent { b.percent.to_string() } else { String::new() };
             let bh = if label.is_empty() { 26.0 } else { 26.0 + t.text_size + 2.0 };
             hover_pill_v(c, hover == Some(Hit::Battery), y, bh);
-            battery(c, w / 2.0 - 11.0, y + 13.0, b, col);
+            battery(c, (w - BATTERY_W) / 2.0, y + 13.0, b, col);
             if !label.is_empty() {
                 let lw = c.text_w(&label, t.text_size - 1.0);
                 c.text(&label, (w - lw) / 2.0, y + 22.0, t.text_size + 2.0, t.text_size - 1.0, col);
@@ -888,5 +948,27 @@ mod tests {
         assert!((c0 + c1 - 900.0).abs() < 2.0, "clock centred: {c0}..{c1}");
         assert_eq!(hits.span(Hit::Notifs).unwrap().1, 900.0 - theme.padding);
         assert_eq!(hits.at(c0 + 1.0), Some(Hit::Clock));
+    }
+
+    /// Two displays: the second pill starts its slots exactly one pill further on, though the
+    /// first holds the longer active slot
+    #[test]
+    fn a_pill_per_display() {
+        let theme = Theme::parse("[layout]\nleft = [\"window\", \"workspaces\"]").unwrap();
+        let Some(font) = crate::theme::font_path(&theme.font) else { return };
+        let mut text = Text::load(&font).unwrap();
+        let mut art = crate::art::Art::new(None);
+        let mut pm = Pixmap::new(1600, 34).unwrap();
+        let homes = (1..=10).map(|i| (i, if i < 6 { "eDP-1" } else { "HDMI-A-1" }.to_string())).collect();
+        let ws = crate::hypr::Workspaces { active: 2, homes, ..Default::default() };
+        let m = Model { ws, app: Some("Files".into()), ..Default::default() };
+        let mut c = Ctx { pm: &mut pm, text: &mut text, s: 1.0, theme: &theme, art: &mut art, dry: false };
+        let hits = draw(&mut c, 1600.0, &m, None);
+        let (s0, s1) = hits.span(Hit::Workspaces).unwrap();
+        assert_eq!(s0, theme.padding + theme.window_w);
+        let mid = |a, b| (hits.span(Hit::Workspace(a)).unwrap().0 + hits.span(Hit::Workspace(b)).unwrap().1) / 2.0;
+        let pitch = (s1 - s0 + 8.0) / 2.0;
+        assert!((mid(6, 10) - mid(1, 5) - pitch).abs() < 0.1);
+        assert_eq!(hits.at(hits.span(Hit::Workspace(6)).unwrap().0 - 5.0), Some(Hit::Workspaces), "between: the strip, to scroll");
     }
 }

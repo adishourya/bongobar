@@ -74,6 +74,7 @@ pub fn affects_workspaces(line: &str) -> bool {
             | "monitoraddedv2"
             | "monitorremoved"
             | "monitorremovedv2"
+            | "configreloaded"
     )
 }
 
@@ -92,6 +93,17 @@ struct WsJson {
     id: i32,
     #[serde(default)]
     windows: u32,
+    #[serde(default)]
+    monitor: String,
+}
+
+/// A workspace rule: which monitor a workspace opens on
+#[derive(Deserialize)]
+struct RuleJson {
+    #[serde(rename = "workspaceString", default)]
+    workspace: String,
+    #[serde(default)]
+    monitor: String,
 }
 
 #[derive(Deserialize)]
@@ -116,12 +128,31 @@ pub struct Workspaces {
     pub active: i32,
     /// Each monitor's shown workspace, by connector name (HDMI-A-1); empty away from Hyprland
     pub per_monitor: Vec<(String, i32)>,
+    /// The monitor each workspace belongs to: where it is, or, while it doesn't exist, where its
+    /// workspace rule opens it. Connected monitors only; empty away from Hyprland
+    pub homes: Vec<(i32, String)>,
 }
 
 impl Workspaces {
     /// The workspace shown on the monitor `name`, else the focused one
     pub fn active_on(&self, name: &str) -> i32 {
         self.per_monitor.iter().find(|(n, _)| n == name).map_or(self.active, |(_, id)| *id)
+    }
+
+    /// Workspaces 1 to `last` by the monitor they belong to, in the order of their first
+    /// workspace. One with no home goes with the one before it. Empty when no homes are known.
+    pub fn groups(&self, last: i32) -> Vec<(String, Vec<i32>)> {
+        let home = |id: i32| self.homes.iter().find(|(i, _)| *i == id).map(|(_, m)| m);
+        let Some(mut at) = (1..=last).find_map(home) else { return Vec::new() };
+        let mut groups: Vec<(String, Vec<i32>)> = Vec::new();
+        for id in 1..=last {
+            at = home(id).unwrap_or(at);
+            match groups.iter_mut().find(|(m, _)| m == at) {
+                Some((_, ids)) => ids.push(id),
+                None => groups.push((at.clone(), vec![id])),
+            }
+        }
+        groups
     }
 }
 
@@ -130,8 +161,35 @@ pub fn workspaces() -> Option<Workspaces> {
     let active: ActiveJson = serde_json::from_str(&request("j/activeworkspace").ok()?).ok()?;
     let mut occupied: Vec<i32> = list.iter().filter(|w| w.id > 0 && w.windows > 0).map(|w| w.id).collect();
     occupied.sort_unstable();
-    let per_monitor = monitors().unwrap_or_default().into_iter().map(|m| (m.name, m.active.id)).collect();
-    Some(Workspaces { occupied, active: active.id, per_monitor })
+    let per_monitor: Vec<(String, i32)> = monitors().unwrap_or_default().into_iter().map(|m| (m.name, m.active.id)).collect();
+    let rules: Vec<RuleJson> = request("j/workspacerules").ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    // where a workspace is comes before where its rule would open it
+    let mut homes: Vec<(i32, String)> = list.into_iter().map(|w| (w.id, w.monitor)).collect();
+    for r in rules {
+        if let Ok(id) = r.workspace.parse()
+            && !homes.iter().any(|(i, _)| *i == id)
+        {
+            homes.push((id, r.monitor));
+        }
+    }
+    homes.retain(|(id, m)| *id > 0 && per_monitor.iter().any(|(n, _)| n == m));
+    homes.sort_unstable();
+    Some(Workspaces { occupied, active: active.id, per_monitor, homes })
+}
+
+/// The focused window's class; empty with none focused
+pub fn active_class() -> String {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Win {
+        class: String,
+    }
+    request("j/activewindow").ok().and_then(|s| serde_json::from_str::<Win>(&s).ok()).unwrap_or_default().class
+}
+
+/// The class in an `activewindow>>class,title` event
+pub fn activated_class(line: &str) -> Option<&str> {
+    line.strip_prefix("activewindow>>")?.split(',').next()
 }
 
 fn monitors() -> Option<Vec<MonitorJson>> {
@@ -158,6 +216,25 @@ mod tests {
         let lines = take_lines(&mut buf);
         assert_eq!(lines, vec!["workspacev2>>3,3", "openwindow>>a,1,kitty,t"]);
         assert_eq!(buf, b"closewin");
+    }
+
+    #[test]
+    fn workspaces_group_by_monitor() {
+        let home = |ids: std::ops::RangeInclusive<i32>, m: &str| ids.map(|i| (i, m.to_string())).collect::<Vec<_>>();
+        let mut ws = Workspaces { homes: [home(1..=5, "eDP-1"), home(6..=10, "HDMI-A-1")].concat(), ..Default::default() };
+        let g = ws.groups(11);
+        assert_eq!(g[0], ("eDP-1".to_string(), vec![1, 2, 3, 4, 5]));
+        assert_eq!(g[1], ("HDMI-A-1".to_string(), vec![6, 7, 8, 9, 10, 11]), "11 has no home: with 10");
+        ws.homes = home(3..=3, "DP-2");
+        assert_eq!(ws.groups(4), vec![("DP-2".to_string(), vec![1, 2, 3, 4])]);
+        assert!(Workspaces::default().groups(10).is_empty());
+    }
+
+    #[test]
+    fn focused_class_from_event() {
+        assert_eq!(activated_class("activewindow>>brave-browser,a, b"), Some("brave-browser"));
+        assert_eq!(activated_class("activewindow>>,"), Some(""));
+        assert_eq!(activated_class("activewindowv2>>55"), None);
     }
 
     #[test]

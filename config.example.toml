@@ -21,7 +21,8 @@ frame_radius = 20
 
 [layout]
 # What sits where, in order, from: workspaces, clock, critters, wifi, battery, notifications,
-# laptop_keyboard (a switch for the laptop's own keyboard, shown while an external one is connected).
+# laptop_keyboard (a switch for the laptop's own keyboard, shown while an external one is connected),
+# window (the focused window's program name; Hyprland, on a bar at the top or bottom).
 # Leave an item out to hide it. On a bar at the left or right, left is the top, centre the
 # middle and right the bottom; hover details show in a tooltip beside the bar.
 left   = ["workspaces"]
@@ -48,11 +49,21 @@ size = 14
 date_on_hover = true
 # colour = "#e5e5e5"        # default: colours.text
 
+[window]
+width = 130             # room kept for the name, so what's beside it stays put; longer names are cut
+# size = 12             # default: bar.text_size - 1
+# colour = "#ababab"    # default: colours.text_dim
+
 [workspaces]
 shown = 10              # always shown; higher ones appear while in use
 spacing = 14            # added to each slot's length: the room between neighbours
 animate = 160           # milliseconds a slot takes to change its look; 0: at once
-# hover = "#202020"     # the pill behind the hovered slot, "none" for none; default: colours.pill
+# hover = "#202020"     # the pill behind the hovered slot, "none" for none; default:
+                        # colours.pill_hover, or colours.pill without split
+split = true            # under Hyprland: a pill per display around the workspaces assigned to it
+                        # (workspace rules), all as long as the longest, with the display's name
+split_label_size = 11
+# split_colour = "#202020"  # default: colours.pill
 # label_font = "Symbols Nerd Font"   # for text labels the main font doesn't have
 
 # Each state draws a rounded rectangle and a label over it, centred in its slot. A slot is as long

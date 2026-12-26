@@ -61,6 +61,7 @@ struct File {
     layout: LayoutFile,
     colours: ColoursFile,
     clock: ClockFile,
+    window: WindowFile,
     workspaces: WsFile,
     battery: BatteryFile,
     critters: CrittersFile,
@@ -151,6 +152,8 @@ pub enum Module {
     Notifications,
     /// The laptop keyboard switch (laptopkb.rs)
     LaptopKeyboard,
+    /// The focused window's program name
+    Window,
 }
 
 impl Module {
@@ -163,7 +166,8 @@ impl Module {
             "battery" => Module::Battery,
             "notifications" | "bell" => Module::Notifications,
             "laptop_keyboard" | "laptop-keyboard" => Module::LaptopKeyboard,
-            _ => return Err(format!("unknown bar item \"{s}\" (workspaces, clock, critters, wifi, battery, notifications, laptop_keyboard)")),
+            "window" => Module::Window,
+            _ => return Err(format!("unknown bar item \"{s}\" (workspaces, window, clock, critters, wifi, battery, notifications, laptop_keyboard)")),
         })
     }
 }
@@ -261,6 +265,22 @@ impl Default for ClockFile {
     }
 }
 
+/// The focused window's program name
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WindowFile {
+    /// The room kept for it, whatever the name, so its neighbours stay put
+    width: f32,
+    size: Option<f32>,
+    colour: Option<Colour>,
+}
+
+impl Default for WindowFile {
+    fn default() -> Self {
+        WindowFile { width: 130.0, size: None, colour: None }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct WsFile {
@@ -274,6 +294,10 @@ struct WsFile {
     hover: Option<Colour>,
     /// A font for text labels the main font lacks (a Nerd Font, say)
     label_font: Option<String>,
+    /// A pill per display around its own workspaces, all the same length, labelled with its name
+    split: bool,
+    split_colour: Option<Colour>,
+    split_label_size: f32,
     active: StateFile,
     occupied: StateFile,
     empty: StateFile,
@@ -287,6 +311,9 @@ impl Default for WsFile {
             animate: 160,
             hover: None,
             label_font: None,
+            split: true,
+            split_colour: None,
+            split_label_size: 11.0,
             active: StateFile::default(),
             occupied: StateFile::default(),
             empty: StateFile::default(),
@@ -440,6 +467,10 @@ pub struct Theme {
     pub date_on_hover: bool,
     pub clock: Rgba,
 
+    pub window_w: f32,
+    pub window_size: f32,
+    pub window: Rgba,
+
     pub ws: WsTheme,
     /// A font for text labels (workspaces.label_font)
     pub icon_font: Option<String>,
@@ -489,6 +520,9 @@ pub struct WsTheme {
     /// Seconds
     pub animate: f64,
     pub hover: Option<Rgba>,
+    /// The pill around each display's workspaces; None: one plain strip
+    pub split: Option<Rgba>,
+    pub split_label: f32,
 }
 
 impl WsTheme {
@@ -552,7 +586,9 @@ impl Theme {
             shown: ws.shown.clamp(0, 50),
             spacing: ws.spacing.clamp(0.0, 100.0),
             animate: ws.animate.min(2000) as f64 / 1000.0,
-            hover: Some(ws.hover.map_or(k.pill.0, |c| c.0)).filter(|c| c.3 > 0),
+            hover: Some(ws.hover.unwrap_or(if ws.split { k.pill_hover } else { k.pill }).0).filter(|c| c.3 > 0),
+            split: ws.split.then(|| ws.split_colour.unwrap_or(k.pill).0),
+            split_label: ws.split_label_size.clamp(6.0, 64.0),
         };
         let position = |s: &str, a: &str, b: &str, what: &str| -> Result<bool, String> {
             match s.to_ascii_lowercase() {
@@ -592,6 +628,10 @@ impl Theme {
             clock_size: f.clock.size.clamp(6.0, 96.0),
             date_on_hover: f.clock.date_on_hover,
             clock: or(f.clock.colour, k.text),
+
+            window_w: f.window.width.clamp(20.0, 1000.0),
+            window_size: f.window.size.unwrap_or(f.bar.text_size - 1.0).clamp(6.0, 64.0),
+            window: or(f.window.colour, k.text_dim),
 
             ws: ws_theme,
             icon_font: ws.label_font.clone(),
