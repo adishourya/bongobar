@@ -139,6 +139,12 @@ impl Workspaces {
         self.per_monitor.iter().find(|(n, _)| n == name).map_or(self.active, |(_, id)| *id)
     }
 
+    /// The last workspace to show: the highest in use on any monitor, at least `shown`
+    pub fn last(&self, shown: i32) -> i32 {
+        let on = self.per_monitor.iter().map(|(_, id)| *id);
+        self.occupied.iter().copied().chain([self.active]).chain(on).max().unwrap_or(1).max(shown)
+    }
+
     /// Workspaces 1 to `last` by the monitor they belong to, in the order of their first
     /// workspace. One with no home goes with the one before it. Empty when no homes are known.
     pub fn groups(&self, last: i32) -> Vec<(String, Vec<i32>)> {
@@ -177,14 +183,56 @@ pub fn workspaces() -> Option<Workspaces> {
     Some(Workspaces { occupied, active: active.id, per_monitor, homes })
 }
 
-/// The focused window's class; empty with none focused
-pub fn active_class() -> String {
-    #[derive(Deserialize, Default)]
-    #[serde(default)]
-    struct Win {
-        class: String,
+/// The focused window, for its program's name and its menu
+#[derive(Deserialize, Default, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Window {
+    pub address: String,
+    pub class: String,
+    pub floating: bool,
+    /// 0: neither maximised nor fullscreen; from 2, fullscreen
+    pub fullscreen: u8,
+    workspace: WindowWs,
+}
+
+#[derive(Deserialize, Default, Clone, PartialEq, Debug)]
+#[serde(default)]
+struct WindowWs {
+    id: i32,
+}
+
+impl Window {
+    pub fn workspace(&self) -> i32 {
+        self.workspace.id
     }
-    request("j/activewindow").ok().and_then(|s| serde_json::from_str::<Win>(&s).ok()).unwrap_or_default().class
+}
+
+/// The focused window; its class is empty with none focused
+pub fn active_window() -> Window {
+    request("j/activewindow").ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// Runs a Lua dispatcher, e.g. `window.close()`. Err is what Hyprland says is wrong with it.
+pub fn dispatch(call: &str) -> Result<(), String> {
+    match request(&format!("dispatch hl.dsp.{call}")) {
+        Ok(r) if r.trim() == "ok" => Ok(()),
+        Ok(r) => Err(r.trim().to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// `s` as a Lua string
+pub fn lua_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out + "\""
 }
 
 /// The class in an `activewindow>>class,title` event
@@ -228,6 +276,12 @@ mod tests {
         ws.homes = home(3..=3, "DP-2");
         assert_eq!(ws.groups(4), vec![("DP-2".to_string(), vec![1, 2, 3, 4])]);
         assert!(Workspaces::default().groups(10).is_empty());
+    }
+
+    #[test]
+    fn lua_strings_are_quoted() {
+        assert_eq!(lua_str(r#"sh -c "a\b""#), r#""sh -c \"a\\b\"""#);
+        assert_eq!(lua_str("a\nb\u{7}"), "\"a\\nb\"");
     }
 
     #[test]

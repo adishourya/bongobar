@@ -2,9 +2,6 @@
 //! lists, in order. Every item can measure itself (a dry run draws nothing), so a section is
 //! measured, placed, then drawn. Everything is in logical pixels, multiplied by the surface scale
 //! when drawn.
-//!
-//! A bar on the left or right runs the same sections down the screen (left at the top, right at
-//! the bottom), with each item in its stacked form; hover details go in a tooltip beside it.
 
 use tiny_skia::{PathBuilder, Pixmap};
 
@@ -19,6 +16,8 @@ pub struct Model {
     pub ws: crate::hypr::Workspaces,
     /// The focused window's program: empty with none focused, None where it can't be known
     pub app: Option<String>,
+    /// That program's menu is open under this bar
+    pub app_menu: bool,
     pub battery: Option<crate::sys::Battery>,
     pub net: crate::sys::Net,
     /// Asked for when the pointer first rests on the wifi icon
@@ -44,10 +43,18 @@ pub struct Model {
     pub laptop_kb: Option<bool>,
 }
 
+impl Model {
+    /// Workspace `id`'s slot as it is now
+    pub fn slot(&self, t: &Theme, id: i32) -> crate::wsanim::Slot {
+        use crate::wsanim::{state, Slot};
+        self.ws_slots.get(id as usize - 1).cloned().unwrap_or_else(|| Slot::still(t.ws.target(state(&self.ws, id), id)))
+    }
+}
+
 /// Clickable parts of the bar, in logical coordinates, filled in by the last draw.
 #[derive(Default, Clone)]
 pub struct Hits {
-    /// (what, start, end) along the bar: x across a horizontal bar, y down a vertical one
+    /// (what, start, end): x along the bar, or y down the frame
     pub items: Vec<(Hit, f32, f32)>,
 }
 
@@ -63,6 +70,8 @@ pub enum Hit {
     Notifs,
     /// The laptop keyboard switch
     LaptopKb,
+    /// The focused program's name: opens its menu
+    Window,
 }
 
 impl Hits {
@@ -179,14 +188,11 @@ fn sections(t: &Theme, _: &Model) -> [(Vec<Module>, Side); 3] {
     [(t.left.clone(), Side::Left), (t.centre.clone(), Side::Centre), (t.right.clone(), Side::Right)]
 }
 
-/// Draws the bar; `len` is its length (its width, or its height when vertical)
-pub fn draw(c: &mut Ctx, len: f32, m: &Model, hover: Option<Hit>) -> Hits {
-    if c.theme.vertical() {
-        return draw_vertical(c, len, m, hover);
-    }
-    let w = len;
+/// Draws the bar, `w` wide; `under` draws on it before the items
+pub fn draw(c: &mut Ctx, w: f32, m: &Model, hover: Option<Hit>, under: impl FnOnce(&mut Ctx)) -> Hits {
     let t = c.theme;
     draw::clear(c.pm, t.bg);
+    under(c);
     let mut hits = Hits::default();
 
     // Measure each section, then place and draw it
@@ -257,7 +263,7 @@ fn item(c: &mut Ctx, md: Module, m: &Model, hover: Option<Hit>, x: f32, hits: &m
         Module::Battery => battery_item(c, m, hover, x, hits),
         Module::Notifications => notifications(c, m, hover, x, hits),
         Module::LaptopKeyboard => laptop_kb_item(c, m, hover, x, hits),
-        Module::Window => window(c, m, x),
+        Module::Window => window(c, m, hover, x, hits),
     }
 }
 
@@ -316,15 +322,22 @@ fn clock(c: &mut Ctx, m: &Model, hover: Option<Hit>, x: f32, hits: &mut Hits) ->
     tw + 2.0 * pad
 }
 
-/// The focused window's program name, in a slot of fixed width so the items beside it stay put
-fn window(c: &mut Ctx, m: &Model, x: f32) -> f32 {
+/// The focused window's program name, in a slot of fixed width so the items beside it stay put.
+/// Clicking it opens the program's menu.
+fn window(c: &mut Ctx, m: &Model, hover: Option<Hit>, x: f32, hits: &mut Hits) -> f32 {
     let Some(app) = &m.app else { return 0.0 };
     let t = c.theme;
-    let pad = 6.0;
+    let pad = 10.0;
     if !c.dry && !app.is_empty() {
         let s = c.s;
         let name = c.text.ellipsize(app, t.window_size * s, (t.window_w - 2.0 * pad) * s);
-        c.text(&name, x + pad, 0.0, t.height as f32, t.window_size, t.window);
+        let w = c.text_w(&name, t.window_size) + 2.0 * pad;
+        let on = hover == Some(Hit::Window) || m.app_menu;
+        // in the bar's centre, the name is centred in its slot
+        let x = if t.centre.contains(&Module::Window) { x + ((t.window_w - w) / 2.0).round() } else { x };
+        hover_pill(c, on, x, w);
+        c.text(&name, x + pad, 0.0, t.height as f32, t.window_size, if on { t.fg } else { t.window });
+        hits.items.push((Hit::Window, x, x + w));
     }
     t.window_w
 }
@@ -424,7 +437,7 @@ fn laptop_kb_icon(c: &mut Ctx, cx: f32, cy: f32, off: bool) {
 
 /// A docked tabby's width (logical): as set, but within the bar's thickness
 pub fn tabby_size(t: &Theme) -> f32 {
-    if t.vertical() { t.critter_w.min(t.width as f32 - 6.0) } else { t.critter_w.min((t.height as f32 - 2.0) / crate::tabby::ASPECT) }
+    t.critter_w.min((t.height as f32 - 2.0) / crate::tabby::ASPECT)
 }
 
 /// One docked tabby, `size` wide with its canvas's top-left at (x, y), logical. Its place is
@@ -540,55 +553,44 @@ fn bell(c: &mut Ctx, cx: f32, cy: f32, col: Rgba) {
     c.circle(cx, cy + 6.0, 1.8, col);
 }
 
-/// The workspace strip along a horizontal bar, from x0
-fn workspaces(c: &mut Ctx, m: &Model, hover: Option<Hit>, x0: f32, hits: &mut Hits) -> f32 {
-    strip(c, m, hover, x0, hits, false)
-}
-
 /// Workspace `id`'s slot as it is now, and how much of the bar it takes: its shape's length or its
 /// label's, whichever is longer, plus the spacing
-fn ws_slot(c: &mut Ctx, m: &Model, id: i32, vertical: bool) -> (crate::wsanim::Slot, f32) {
-    use crate::wsanim::{state, Look, Slot};
+fn ws_slot(c: &mut Ctx, m: &Model, id: i32) -> (crate::wsanim::Slot, f32) {
+    use crate::wsanim::Look;
     let ws = &c.theme.ws;
-    let slot = m.ws_slots.get(id as usize - 1).cloned().unwrap_or_else(|| Slot::still(ws.target(state(&m.ws, id), id)));
-    let label_w = |c: &mut Ctx, l: &Look| label_extent(c, &l.label, id, l.label_size, vertical);
+    let slot = m.slot(c.theme, id);
+    let label_w = |c: &mut Ctx, l: &Look| label_extent(c, &l.label, id, l.label_size);
     let (lw0, lw1) = (label_w(c, &slot.from), label_w(c, &slot.to));
     let ext = slot.now().length.max(lw0 + (lw1 - lw0) * slot.t) + ws.spacing;
     (slot, ext)
 }
 
-/// The workspaces along the bar from `start`: with `workspaces.split`, a pill per display, all the
+/// The workspaces along the bar from `start` (nothing while they are on the frame): with `workspaces.split`, a pill per display, all the
 /// same length, each with the display's name and its own workspaces; else one plain run of slots
-fn strip(c: &mut Ctx, m: &Model, hover: Option<Hit>, start: f32, hits: &mut Hits, vertical: bool) -> f32 {
+fn workspaces(c: &mut Ctx, m: &Model, hover: Option<Hit>, start: f32, hits: &mut Hits) -> f32 {
+    if crate::rail::shown(c.theme) {
+        return 0.0;
+    }
     const PAD: f32 = 10.0;
     const LABEL_GAP: f32 = 6.0;
     const PILL_GAP: f32 = 8.0;
     let t = c.theme;
-    let last = m.ws.occupied.iter().copied().chain([m.ws.active]).max().unwrap_or(1).max(t.ws.shown);
+    let last = m.ws.last(t.ws.shown);
     let groups = if t.ws.split.is_some() { m.ws.groups(last) } else { Vec::new() };
     let mut p = start;
     let Some(pill) = t.ws.split.filter(|_| !groups.is_empty()) else {
         for id in 1..=last {
-            p += slot(c, m, hover, id, p, hits, vertical);
+            p += slot(c, m, hover, id, p, hits);
         }
         hits.items.insert(0, (Hit::Workspaces, start, p));
         return p - start;
     };
 
-    let cross = if vertical { t.width } else { t.height } as f32;
-    let thick = if vertical { cross - 6.0 } else { (cross - 12.0).max(cross * 0.6) };
-    // the name's size (shrunk to fit across a side bar) and the room it takes along the bar
+    let cross = t.height as f32;
+    let thick = (cross - 12.0).max(cross * 0.6);
     let size = t.ws.split_label;
-    let names: Vec<(f32, f32)> = groups
-        .iter()
-        .map(|(name, _)| {
-            let w = c.text_w(name, size);
-            let px = if vertical { size * ((thick - 4.0) / w).min(1.0) } else { size };
-            (px, w * px / size)
-        })
-        .collect();
-    let label = if vertical { size * 1.4 } else { names.iter().fold(0.0, |a, n| n.1.max(a)) };
-    let runs: Vec<f32> = groups.iter().map(|(_, ids)| ids.iter().map(|id| ws_slot(c, m, *id, vertical).1).sum()).collect();
+    let label = groups.iter().map(|(name, _)| c.text_w(name, size)).fold(0.0, f32::max);
+    let runs: Vec<f32> = groups.iter().map(|(_, ids)| ids.iter().map(|id| ws_slot(c, m, *id).1).sum()).collect();
     let run = runs.iter().copied().fold(0.0, f32::max);
     // the slots carry half their spacing at the ends already
     let len = PAD + label + LABEL_GAP + run + (PAD - t.ws.spacing / 2.0).max(0.0);
@@ -598,17 +600,11 @@ fn strip(c: &mut Ctx, m: &Model, hover: Option<Hit>, start: f32, hits: &mut Hits
         }
         let across = (cross - thick) / 2.0;
         let col = if *name == m.here { t.fg } else { t.fg_dim };
-        let (px, w) = names[i];
-        if vertical {
-            c.rounded(across, p, thick, len, (thick / 2.0).min(14.0), pill);
-            c.text(name, (cross - w) / 2.0, p + PAD, label, px, col);
-        } else {
-            c.rounded(p, across, len, thick, thick / 2.0, pill);
-            c.text(name, p + PAD, 0.0, cross, px, col);
-        }
+        c.rounded(p, across, len, thick, thick / 2.0, pill);
+        c.text(name, p + PAD, 0.0, cross, size, col);
         let mut at = p + PAD + label + LABEL_GAP + (run - runs[i]) / 2.0;
         for id in ids {
-            at += slot(c, m, hover, *id, at, hits, vertical);
+            at += slot(c, m, hover, *id, at, hits);
         }
         p += len;
     }
@@ -618,13 +614,11 @@ fn strip(c: &mut Ctx, m: &Model, hover: Option<Hit>, start: f32, hits: &mut Hits
 
 /// One workspace's slot at `p`: a rounded rectangle and a label, in the look of its state (active,
 /// occupied, empty), part way through a change while it animates. Returns its extent.
-fn slot(c: &mut Ctx, m: &Model, hover: Option<Hit>, id: i32, p: f32, hits: &mut Hits, vertical: bool) -> f32 {
+fn slot(c: &mut Ctx, m: &Model, hover: Option<Hit>, id: i32, p: f32, hits: &mut Hits) -> f32 {
     let t = c.theme;
     let ws = &t.ws;
-    let cross = if vertical { t.width } else { t.height } as f32;
-    // (along, across) to (x, y)
-    let xy = |a: f32, b: f32| if vertical { (b, a) } else { (a, b) };
-    let (slot, ext) = ws_slot(c, m, id, vertical);
+    let cross = t.height as f32;
+    let (slot, ext) = ws_slot(c, m, id);
     let look = slot.now();
     let mid = p + ext / 2.0;
     let cc = cross / 2.0;
@@ -632,14 +626,12 @@ fn slot(c: &mut Ctx, m: &Model, hover: Option<Hit>, id: i32, p: f32, hits: &mut 
         && let Some(col) = ws.hover
     {
         let inset = if ws.split.is_some() { 20.0 } else { 12.0 };
-        let across = if vertical { (t.height as f32 - 12.0).min(cross - 8.0) } else { cross - inset }.max(4.0);
-        let (x, y) = xy(p + 1.0, cc - across / 2.0);
-        let (w, h) = xy(ext - 2.0, across);
-        c.rounded(x, y, w, h, across / 2.0, col);
+        let across = (cross - inset).max(4.0);
+        c.rounded(p + 1.0, cc - across / 2.0, ext - 2.0, across, across / 2.0, col);
     }
     if look.colour.3 > 0 && look.length > 0.0 && look.thickness > 0.0 {
-        let (w, h) = xy(look.length, look.thickness);
-        let (x, y) = xy(mid - look.length / 2.0, cc - look.thickness / 2.0);
+        let (w, h) = (look.length, look.thickness);
+        let (x, y) = (mid - w / 2.0, cc - h / 2.0);
         let r = look.radius.min(w.min(h) / 2.0);
         if look.outline > 0.0 {
             c.rounded_ring(x, y, w, h, r, look.outline, look.colour);
@@ -647,7 +639,7 @@ fn slot(c: &mut Ctx, m: &Model, hover: Option<Hit>, id: i32, p: f32, hits: &mut 
             c.rounded(x, y, w, h, r, look.colour);
         }
     }
-    let (lx, ly) = xy(mid, cc);
+    let (lx, ly) = (mid, cc);
     if slot.from.label == slot.to.label {
         ws_icon(c, &look.label, id, lx, ly, look.label_size, look.label_colour, m.paw);
     } else {
@@ -661,12 +653,10 @@ fn slot(c: &mut Ctx, m: &Model, hover: Option<Hit>, id: i32, p: f32, hits: &mut 
 }
 
 /// How much room a label takes along the bar
-fn label_extent(c: &mut Ctx, label: &Icon, id: i32, size: f32, vertical: bool) -> f32 {
+fn label_extent(c: &mut Ctx, label: &Icon, id: i32, size: f32) -> f32 {
     match label {
         Icon::None => 0.0,
-        Icon::Number if vertical => size,
         Icon::Number => c.text_w(&id.to_string(), size),
-        Icon::Text(_) if vertical => size,
         Icon::Text(s) => {
             let sc = c.s;
             match c.art.icon_font.as_mut() {
@@ -777,178 +767,9 @@ fn ghost(c: &mut Ctx, cx: f32, cy: f32, r: f32, col: Rgba) {
     }
 }
 
-/// The hover details of a vertical bar, in their own small surface
-pub fn draw_tooltip(c: &mut Ctx, w: f32, h: f32, text: &str) {
-    let t = c.theme;
-    draw::clear(c.pm, Rgba(0, 0, 0, 0));
-    c.rounded(0.0, 0.0, w, h, 8.0, t.bg);
-    c.text(text, 10.0, 0.0, h, t.text_size, t.fg_dim);
-}
-
-// ---- the bar on the left or right ------------------------------------------------------------
-
-fn draw_vertical(c: &mut Ctx, h: f32, m: &Model, hover: Option<Hit>) -> Hits {
-    let t = c.theme;
-    draw::clear(c.pm, t.bg);
-    let mut hits = Hits::default();
-    for (mods, side) in sections(t, m) {
-        let mut scratch = Hits::default();
-        c.dry = true;
-        let heights: Vec<f32> = mods.iter().map(|md| item_v(c, *md, m, hover, 0.0, &mut scratch)).collect();
-        c.dry = false;
-        let shown = heights.iter().filter(|h| **h > 0.0).count();
-        let total: f32 = heights.iter().sum::<f32>() + t.gap * shown.saturating_sub(1) as f32;
-        let mut y = match side {
-            Side::Left => t.padding,
-            Side::Centre => ((h - total) / 2.0).round(),
-            Side::Right => h - t.padding - total,
-        };
-        for (md, mh) in mods.iter().zip(heights) {
-            if mh > 0.0 {
-                item_v(c, *md, m, hover, y, &mut hits);
-                y += mh + t.gap;
-            }
-        }
-    }
-    hits
-}
-
-/// Draws one item in its stacked form from y down (or measures it); returns its height
-fn item_v(c: &mut Ctx, md: Module, m: &Model, hover: Option<Hit>, y: f32, hits: &mut Hits) -> f32 {
-    let w = c.theme.width as f32;
-    let (hit, h) = match md {
-        Module::Workspaces => return workspaces_v(c, m, hover, y, hits),
-        // a name has no room across a side bar
-        Module::Window => return 0.0,
-        Module::Clock => (Hit::Clock, clock_v(c, m, hover, y)),
-        Module::Critters => (Hit::Cat, critters_v(c, m, hover, y)),
-        Module::Wifi => {
-            hover_pill_v(c, hover == Some(Hit::Wifi), y, 30.0);
-            let t = c.theme;
-            match m.net {
-                crate::sys::Net::Wifi(q) => wifi(c, w / 2.0, y + 21.0, q, t.fg, t.fg_faint),
-                crate::sys::Net::Wired => ethernet(c, w / 2.0, y + 15.0, t.fg),
-                crate::sys::Net::Offline => wifi(c, w / 2.0, y + 21.0, 0, t.fg_faint, t.fg_faint),
-            }
-            (Hit::Wifi, 30.0)
-        }
-        Module::Notifications => {
-            hover_pill_v(c, hover == Some(Hit::Notifs), y, 30.0);
-            let t = c.theme;
-            let (cx, cy) = (w / 2.0, y + 15.0);
-            bell(c, cx, cy, if m.dnd { t.fg_faint } else { t.fg });
-            if m.notif_count > 0 && !m.dnd {
-                c.circle(cx + 5.5, cy - 6.0, 3.0, t.urgent);
-            }
-            if m.dnd {
-                c.stroke(1.6, t.fg_faint, |pb, s| {
-                    pb.move_to((cx - 7.0) * s, (cy - 7.0) * s);
-                    pb.line_to((cx + 7.0) * s, (cy + 7.0) * s);
-                });
-            }
-            (Hit::Notifs, 30.0)
-        }
-        Module::LaptopKeyboard => {
-            let Some(off) = m.laptop_kb else { return 0.0 };
-            hover_pill_v(c, hover == Some(Hit::LaptopKb), y, 30.0);
-            laptop_kb_icon(c, w / 2.0, y + 15.0, off);
-            (Hit::LaptopKb, 30.0)
-        }
-        Module::Battery => {
-            let Some(b) = &m.battery else { return 0.0 };
-            let t = c.theme;
-            let col = battery_colour(t, b);
-            let label = if t.bat_percent { b.percent.to_string() } else { String::new() };
-            let bh = if label.is_empty() { 26.0 } else { 26.0 + t.text_size + 2.0 };
-            hover_pill_v(c, hover == Some(Hit::Battery), y, bh);
-            battery(c, (w - BATTERY_W) / 2.0, y + 13.0, b, col);
-            if !label.is_empty() {
-                let lw = c.text_w(&label, t.text_size - 1.0);
-                c.text(&label, (w - lw) / 2.0, y + 22.0, t.text_size + 2.0, t.text_size - 1.0, col);
-            }
-            (Hit::Battery, bh)
-        }
-    };
-    hits.items.push((hit, y, y + h));
-    h
-}
-
-fn hover_pill_v(c: &mut Ctx, on: bool, y: f32, h: f32) {
-    if on {
-        let col = c.theme.pill;
-        let w = c.theme.width as f32 - 8.0;
-        c.rounded(4.0, y + 1.0, w, h - 2.0, (w / 2.0).min(h / 2.0 - 1.0).min(12.0), col);
-    }
-}
-
-/// The time, one line per line of `clock.vertical_format`, each centred
-fn clock_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y: f32) -> f32 {
-    let t = c.theme;
-    let w = t.width as f32;
-    let lh = (t.clock_size * 1.25).round();
-    let lines: Vec<&str> = m.time.lines().collect();
-    let h = lines.len().max(1) as f32 * lh + 12.0;
-    hover_pill_v(c, hover == Some(Hit::Clock), y, h);
-    for (i, line) in lines.iter().enumerate() {
-        let lw = c.text_w(line, t.clock_size);
-        c.text(line, (w - lw) / 2.0, y + 6.0 + i as f32 * lh, lh, t.clock_size, t.clock);
-    }
-    h
-}
-
-/// The tabbies one under another, shrunk to the bar's width if need be, the typing speed under
-fn critters_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y: f32) -> f32 {
-    let t = c.theme;
-    let w = t.width as f32;
-    let size = tabby_size(t);
-    let ch = size * crate::tabby::ASPECT;
-    let ts = t.text_size - 2.0;
-    let wpm = if t.show_wpm { m.wpm.to_string() } else { String::new() };
-    let text_h = if wpm.is_empty() { 0.0 } else { ts + 4.0 };
-    let h = m.docked as f32 * (ch + 2.0) + text_h + 10.0;
-    hover_pill_v(c, hover == Some(Hit::Cat), y, h);
-    let mut cy = y + 5.0;
-    for _ in 0..m.docked {
-        tabby(c, m, size, (w - size) / 2.0, cy);
-        cy += ch + 2.0;
-    }
-    if !wpm.is_empty() {
-        let col = if m.wpm > 0 { t.fg_dim } else { t.fg_faint };
-        let lw = c.text_w(&wpm, ts);
-        c.text(&wpm, (w - lw) / 2.0, cy, text_h, ts, col);
-    }
-    h
-}
-
-/// The workspace strip down a vertical bar, from y0
-fn workspaces_v(c: &mut Ctx, m: &Model, hover: Option<Hit>, y0: f32, hits: &mut Hits) -> f32 {
-    strip(c, m, hover, y0, hits, true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A vertical bar stacks its sections: workspaces from the top, the right section at the bottom
-    #[test]
-    fn vertical_layout() {
-        let theme = Theme::parse("[bar]\nposition = \"left\"").unwrap();
-        let Some(font) = crate::theme::font_path(&theme.font) else { return };
-        let mut text = Text::load(&font).unwrap();
-        let mut art = crate::art::Art::new(None);
-        let mut pm = Pixmap::new(44, 900).unwrap();
-        let m = Model { time: "17\n22".into(), ws: crate::hypr::Workspaces { active: 2, occupied: vec![1], ..Default::default() }, ..Default::default() };
-        let mut c = Ctx { pm: &mut pm, text: &mut text, s: 1.0, theme: &theme, art: &mut art, dry: false };
-        let hits = draw(&mut c, 900.0, &m, None);
-        let (w0, w1) = hits.span(Hit::Workspaces).unwrap();
-        assert_eq!(w0, theme.padding);
-        assert_eq!(hits.span(Hit::Workspace(1)).unwrap().0, w0);
-        assert!(w1 > w0 + 9.0 * theme.ws.spacing);
-        let (c0, c1) = hits.span(Hit::Clock).unwrap();
-        assert!((c0 + c1 - 900.0).abs() < 2.0, "clock centred: {c0}..{c1}");
-        assert_eq!(hits.span(Hit::Notifs).unwrap().1, 900.0 - theme.padding);
-        assert_eq!(hits.at(c0 + 1.0), Some(Hit::Clock));
-    }
 
     /// Two displays: the second pill starts its slots exactly one pill further on, though the
     /// first holds the longer active slot
@@ -963,7 +784,7 @@ mod tests {
         let ws = crate::hypr::Workspaces { active: 2, homes, ..Default::default() };
         let m = Model { ws, app: Some("Files".into()), ..Default::default() };
         let mut c = Ctx { pm: &mut pm, text: &mut text, s: 1.0, theme: &theme, art: &mut art, dry: false };
-        let hits = draw(&mut c, 1600.0, &m, None);
+        let hits = draw(&mut c, 1600.0, &m, None, |_| {});
         let (s0, s1) = hits.span(Hit::Workspaces).unwrap();
         assert_eq!(s0, theme.padding + theme.window_w);
         let mid = |a, b| (hits.span(Hit::Workspace(a)).unwrap().0 + hits.span(Hit::Workspace(b)).unwrap().1) / 2.0;

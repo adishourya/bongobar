@@ -17,12 +17,12 @@ use crate::theme::Edge;
 /// The frame's edges for a bar on `bar`, in the order to make them, and whether each draws the
 /// rounded corners at its ends
 pub fn edges(bar: Edge) -> [(Edge, bool); 3] {
-    match bar {
-        Edge::Top => [(Edge::Left, true), (Edge::Right, true), (Edge::Bottom, false)],
-        Edge::Bottom => [(Edge::Left, true), (Edge::Right, true), (Edge::Top, false)],
-        Edge::Left => [(Edge::Top, true), (Edge::Bottom, true), (Edge::Right, false)],
-        Edge::Right => [(Edge::Top, true), (Edge::Bottom, true), (Edge::Left, false)],
-    }
+    [(Edge::Left, true), (Edge::Right, true), (if bar == Edge::Bottom { Edge::Top } else { Edge::Bottom }, false)]
+}
+
+/// The free height of a side `h` high, between the bar and the far edge's band
+fn inside(bar: Edge, h: f32, width: f32) -> (f32, f32) {
+    if bar == Edge::Bottom { (width, h) } else { (0.0, h - width) }
 }
 
 pub fn anchor(edge: Edge) -> Anchor {
@@ -52,8 +52,9 @@ pub fn across(width: u32, radius: f32, corners: bool) -> u32 {
 }
 
 /// Draws one edge on a surface `w`×`h` logical: a band `width` thick along the
-/// screen edge and, with `corners`, a rounded inside corner of `radius` at each end
-pub fn draw(pm: &mut Pixmap, edge: Edge, corners: bool, (w, h): (f32, f32), width: f32, radius: f32, col: Rgba) {
+/// screen edge and, with `corners`, a rounded inside corner of `radius` at each end of its free
+/// height, for a bar on `bar`
+pub fn draw(pm: &mut Pixmap, bar: Edge, edge: Edge, corners: bool, (w, h): (f32, f32), width: f32, radius: f32, col: Rgba) {
     draw::clear(pm, Rgba(0, 0, 0, 0));
     // logical to buffer pixels, per axis: the buffer is rounded up to whole pixels and stretched
     // over the surface, so its last row and column are the screen's edge
@@ -80,9 +81,10 @@ pub fn draw(pm: &mut Pixmap, edge: Edge, corners: bool, (w, h): (f32, f32), widt
     // the corner: from the band's inner edge out along the neighbour, back along a quarter circle
     const K: f32 = 0.552_284_8; // a cubic's control distance for a quarter circle
     let (t, r) = (width, radius);
-    // the bar's end, and the far edge's band's inner edge (the band lies over the last `t`)
-    for near in [true, false] {
-        let a = |d: f32| if near { d } else { len - t - d };
+    // at the bar, and at the inner edge of the far edge's band
+    let (start, end) = inside(bar, len, t);
+    for first in [true, false] {
+        let a = |d: f32| if first { start + d } else { end - d };
         let mut pb = PathBuilder::new();
         let p = |pb: &mut PathBuilder, f: fn(&mut PathBuilder, f32, f32), aa: f32, bb: f32| {
             let (x, y) = at(aa, bb);
@@ -106,7 +108,7 @@ mod tests {
         let (t, r) = (8.0, 20.0);
         let (w, h) = (across(8, r, true) as f32, 300.0);
         let mut pm = Pixmap::new(w as u32, h as u32).unwrap();
-        draw(&mut pm, Edge::Left, true, (w, h), t, r, Rgba(255, 255, 255, 255));
+        draw(&mut pm, Edge::Top, Edge::Left, true, (w, h), t, r, Rgba(255, 255, 255, 255));
         let alpha = |x: u32, y: u32| pm.pixel(x, y).unwrap().alpha();
         assert_eq!(alpha(2, 150), 255, "the band");
         assert_eq!(alpha(20, 150), 0, "inside, mid-edge: clear");
@@ -114,11 +116,15 @@ mod tests {
         assert_eq!(alpha(9, h as u32 - 10), 255, "the far corner, on the far band's inner edge");
         assert_eq!(alpha(20, h as u32 - 2), 0, "under the far band: left to it");
         assert_eq!(alpha(26, 18), 0, "past the curve: clear");
+        // under a bar at the bottom, the same upside down
+        draw(&mut pm, Edge::Bottom, Edge::Left, true, (w, h), t, r, Rgba(255, 255, 255, 255));
+        let alpha = |x: u32, y: u32| pm.pixel(x, y).unwrap().alpha();
+        assert_eq!((alpha(9, 9), alpha(9, h as u32 - 2), alpha(20, 2)), (255, 255, 0));
     }
 
     #[test]
     fn far_edge_comes_last() {
-        for bar in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+        for bar in [Edge::Top, Edge::Bottom] {
             let e = edges(bar);
             assert!(e[0].1 && e[1].1 && !e[2].1);
             assert!(e.iter().all(|(x, _)| *x != bar));

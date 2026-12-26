@@ -22,6 +22,7 @@ mod menu;
 mod notifs;
 mod panel;
 mod popup;
+mod rail;
 mod sound;
 mod sys;
 mod tabby;
@@ -137,7 +138,7 @@ pub struct App {
     sound_on: bool,
     /// The pack picked from the menu (kept in sounds.json); else [sounds] pack
     sound_pick: Option<String>,
-    pack_menu: Option<PackMenu>,
+    menu: Option<Menu>,
     sound_tx: Option<channel::Sender<sound::Msg>>,
 }
 
@@ -150,8 +151,12 @@ struct BarSurf {
     dirty: bool,
     hits: bar::Hits,
     hover: Option<bar::Hit>,
-    /// The hover details of a bar on the left or right, beside it
-    tooltip: Option<Tooltip>,
+    /// The focused program's menu is open under it
+    app_menu: bool,
+    /// The workspaces on its frame: what is where, and what the pointer is on
+    /// (on its left side, on its right)
+    rail_hits: [bar::Hits; 2],
+    rail_hover: Option<bar::Hit>,
     /// The workspace shown on its display
     ws_active: i32,
     /// Its workspace slots on their way between looks
@@ -169,6 +174,20 @@ struct BarSurf {
     under: Vec<(i32, i32, u32, tiny_skia::Pixmap)>,
 }
 
+impl BarSurf {
+    /// The workspaces on its frame need drawing again: they run over the bar too
+    fn rail_dirty(&mut self) {
+        self.frames.iter_mut().for_each(|f| f.dirty = true);
+        self.dirty = true;
+    }
+
+    /// The screen's frame, once its surfaces have their sizes
+    fn geo(&self, t: &theme::Theme) -> Option<rail::Geo> {
+        let side = self.frames.iter().find(|f| f.edge == theme::Edge::Left && f.panel.configured)?;
+        (rail::shown(t) && self.panel.configured).then(|| rail::Geo::new(t, self.panel.w as f32, (side.panel.h + t.height) as f32))
+    }
+}
+
 /// A notification surface and what is drawn on it
 struct Popup {
     panel: Panel,
@@ -184,19 +203,22 @@ impl Popup {
     }
 }
 
-struct Tooltip {
-    panel: Panel,
-    text: String,
-    dirty: bool,
+/// What a menu was opened from
+#[derive(PartialEq)]
+enum MenuFrom {
+    /// A floating tabby's speaker, by the tabby's id: the sound packs
+    Floater(String),
+    /// The program's name in a bar: this window's menu
+    App(hypr::Window),
 }
 
-/// The sound pack menu, opened from a floating tabby's speaker
-struct PackMenu {
+struct Menu {
     panel: Panel,
-    /// The floater it came from
-    from: String,
+    from: MenuFrom,
     items: Vec<menu::Item>,
-    hover: Option<usize>,
+    /// Which corners are round: not the ones against the bar and the frame
+    round: [bool; 4],
+    hover: Option<(usize, i32)>,
     /// The pointer has been over it (leaving then closes it)
     entered: bool,
     dirty: bool,
@@ -237,7 +259,6 @@ enum Drag {
 #[derive(Clone, Copy, PartialEq)]
 enum Surf {
     Bar(usize),
-    Tooltip(usize),
     Toasts,
     Centre,
     Floater(usize),
@@ -252,9 +273,6 @@ impl App {
             if b.panel.surface() == s {
                 return Some(Surf::Bar(i));
             }
-            if b.tooltip.as_ref().is_some_and(|p| p.panel.surface() == s) {
-                return Some(Surf::Tooltip(i));
-            }
             if let Some(j) = b.frames.iter().position(|f| f.panel.surface() == s) {
                 return Some(Surf::Frame(i, j));
             }
@@ -263,7 +281,7 @@ impl App {
             Some(Surf::Toasts)
         } else if self.centre.as_ref().is_some_and(|p| p.panel.surface() == s) {
             Some(Surf::Centre)
-        } else if self.pack_menu.as_ref().is_some_and(|m| m.panel.surface() == s) {
+        } else if self.menu.as_ref().is_some_and(|m| m.panel.surface() == s) {
             Some(Surf::Menu)
         } else {
             self.floaters.iter().position(|f| f.panel.surface() == s).map(Surf::Floater)
@@ -274,7 +292,7 @@ impl App {
         match which {
             Surf::Toasts => self.toasts.as_mut(),
             Surf::Centre => self.centre.as_mut(),
-            Surf::Bar(_) | Surf::Tooltip(_) | Surf::Floater(_) | Surf::Menu | Surf::Frame(..) => None,
+            Surf::Bar(_) | Surf::Floater(_) | Surf::Menu | Surf::Frame(..) => None,
         }
     }
 
@@ -407,7 +425,9 @@ impl App {
             dirty: true,
             hits: bar::Hits::default(),
             hover: None,
-            tooltip: None,
+            app_menu: false,
+            rail_hits: Default::default(),
+            rail_hover: None,
             ws_active,
             ws_anim: wsanim::Anim::new(self.theme.ws.animate),
             frames: Vec::new(),
@@ -835,7 +855,7 @@ impl App {
     }
 
     fn tick_clock(&mut self) {
-        let (t, d) = (clock::format(self.theme.time_format()), clock::format(&self.theme.date_format));
+        let (t, d) = (clock::format(self.theme.clock_format.as_str()), clock::format(&self.theme.date_format));
         if t != self.model.time || d != self.model.date {
             self.model.time = t;
             self.model.date = d;
@@ -951,8 +971,8 @@ impl App {
 
     fn open_pack_menu(&mut self, i: usize) {
         let f = &self.floaters[i];
-        if self.pack_menu.as_ref().is_some_and(|m| m.from == f.id) {
-            self.pack_menu = None;
+        if self.menu.as_ref().is_some_and(|m| m.from == MenuFrom::Floater(f.id.clone())) {
+            self.menu = None;
             return;
         }
         let items = menu::items(sound::pack_names());
@@ -962,22 +982,58 @@ impl App {
         let x = (f.x + (bx + br) as f64 - w as f64).max(0.0).round() as i32;
         let y = (f.y + (by + br) as f64 + 4.0).round() as i32;
         let out = self.displays().into_iter().find(|d| d.0 == f.output).map(|d| d.1);
-        let mut panel = Panel::new_on(
-            &self.g,
-            &self.qh,
-            panel::Spec {
-                namespace: "bongobar-menu",
-                layer: Layer::Overlay,
-                anchor: Anchor::TOP | Anchor::LEFT,
-                size: (w, h),
-                exclusive: -1,
-                margin: (y, 0, 0, x),
-                keyboard: KeyboardInteractivity::None,
-            },
-            out.as_ref(),
-        );
-        panel.scale120 = f.panel.scale120;
-        self.pack_menu = Some(PackMenu { panel, from: f.id.clone(), items, hover: None, entered: false, dirty: true });
+        let (from, scale) = (MenuFrom::Floater(f.id.clone()), f.panel.scale120);
+        self.show_menu(from, items, (w, h), Anchor::TOP | Anchor::LEFT, (y, 0, 0, x), [true; 4], out.as_ref(), scale);
+    }
+
+    /// The focused program's menu, under its name in bar `i`; or away with it
+    fn open_app_menu(&mut self, i: usize) {
+        if self.close_app_menu() {
+            return;
+        }
+        let win = hypr::active_window();
+        let Some((x0, x1)) = self.bars[i].hits.span(bar::Hit::Window).filter(|_| !win.address.is_empty()) else { return };
+        let b = &self.bars[i];
+        let ws = &self.model.ws;
+        // the displays other than the window's own
+        let home = ws.homes.iter().find(|(id, _)| *id == win.workspace()).map_or(&b.name, |(_, m)| m);
+        let others: Vec<(String, i32)> = ws.per_monitor.iter().filter(|(n, _)| n != home).cloned().collect();
+        let items = menu::app_items(&appname::of(&win.class).actions, &win, &ws.groups(ws.last(self.theme.ws.shown)), &others);
+        let size = menu::size(&mut self.text, b.panel.scale(), self.theme.text_size, &items);
+        let x0 = app_menu_start(&self.theme, (x0, x1), size.0 as f32);
+        let (anchor, round) = app_menu_place(&self.theme, x0);
+        let (x, h) = (app_menu_x(&self.theme, x0), self.theme.height as i32);
+        let (out, scale) = (b.output.clone(), b.panel.scale120);
+        self.show_menu(MenuFrom::App(win), items, size, anchor, (h, 0, h, x), round, Some(&out), scale);
+        self.bars[i].dirty = true;
+        self.bars[i].app_menu = true;
+    }
+
+    /// Whether the program's menu was open
+    fn close_app_menu(&mut self) -> bool {
+        let open = self.menu.as_ref().is_some_and(|m| matches!(m.from, MenuFrom::App(_)));
+        if open {
+            self.menu = None;
+        }
+        open
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_menu(
+        &mut self,
+        from: MenuFrom,
+        items: Vec<menu::Item>,
+        size: (u32, u32),
+        anchor: Anchor,
+        margin: (i32, i32, i32, i32),
+        round: [bool; 4],
+        output: Option<&wl_output::WlOutput>,
+        scale120: u32,
+    ) {
+        let spec = Spec { namespace: "bongobar-menu", layer: Layer::Overlay, anchor, size, exclusive: -1, margin, keyboard: KeyboardInteractivity::None };
+        let mut panel = Panel::new_on(&self.g, &self.qh, spec, output);
+        panel.scale120 = scale120;
+        self.menu = Some(Menu { panel, from, items, round, hover: None, entered: false, dirty: true });
     }
 
     /// The item playing: a pack, or Off
@@ -987,33 +1043,44 @@ impl App {
         }
         let playing = sound::find(self.sound_pack()).ok()?;
         let folder = playing.file_name()?.to_str()?;
-        items.iter().position(|it| it.pack.as_deref() == Some(folder))
+        items.iter().position(|it| matches!(&it.act, menu::Act::Pack(Some(p)) if p == folder))
     }
 
     fn menu_pointer(&mut self, ev: &PointerEvent) {
-        let Some(m) = self.pack_menu.as_mut() else { return };
+        let Some(m) = self.menu.as_mut() else { return };
         match ev.kind {
             PointerEventKind::Leave { .. } => {
                 if m.entered {
-                    self.pack_menu = None;
+                    self.menu = None;
                 }
                 return;
             }
             PointerEventKind::Enter { .. } => m.entered = true,
             _ => {}
         }
-        let hover = menu::hit(&m.items, ev.position.1 as f32);
+        let hover = menu::hit(&m.items, ev.position.0 as f32, ev.position.1 as f32);
         if hover != m.hover {
             m.hover = hover;
             m.dirty = true;
         }
         if let PointerEventKind::Press { button: BTN_LEFT, .. } = ev.kind
-            && let Some(i) = hover
+            && let Some((i, n)) = hover
         {
-            let pack = m.items[i].pack.clone();
-            self.pack_menu = None;
-            if let Err(e) = self.pick_pack(pack) {
-                self.toast("Switch sounds off", e, "bongobar-sound");
+            let Some(mut m) = self.menu.take() else { return };
+            let call = match (m.items.swap_remove(i).act, &m.from) {
+                (menu::Act::Pack(pack), _) => {
+                    if let Err(e) = self.pick_pack(pack) {
+                        self.toast("Switch sounds off", e, "bongobar-sound");
+                    }
+                    return;
+                }
+                (menu::Act::Dispatch(call), _) => call,
+                (menu::Act::Workspaces(_), MenuFrom::App(w)) => menu::move_to(&w.address, n),
+                _ => return,
+            };
+            if let Err(e) = hypr::dispatch(&call) {
+                eprintln!("bongobar: {call}: {e}");
+                self.toast("That didn't work", e, "bongobar-menu");
             }
         }
     }
@@ -1073,11 +1140,10 @@ impl App {
                 _ => eprintln!("bongobar: font {:?} not found; keeping the old one", t.font),
             }
         }
-        if (t.thickness(), t.edge) != (old.thickness(), old.edge) {
+        if (t.height, t.edge) != (old.height, old.edge) {
             for b in &mut self.bars {
-                b.panel.reshape(bar_anchor(t), bar_size(t), t.thickness() as i32);
+                b.panel.reshape(bar_anchor(t), (0, t.height), t.height as i32);
                 b.hover = None;
-                b.tooltip = None;
             }
         }
         if t.icon_font != old.icon_font {
@@ -1144,13 +1210,6 @@ impl App {
                         p.dirty = true;
                     }
             }
-            Some(Surf::Tooltip(i)) => {
-                if let Some(p) = self.bars[i].tooltip.as_mut()
-                    && p.panel.scale120 != scale120 {
-                        p.panel.scale120 = scale120;
-                        p.dirty = true;
-                    }
-            }
             Some(Surf::Floater(i)) => {
                 let f = &mut self.floaters[i];
                 if f.panel.scale120 != scale120 {
@@ -1176,24 +1235,27 @@ impl App {
                 b.ws_active = self.model.ws.active_on(&b.name);
             }
             self.retarget_ws();
+            self.strips_dirty();
+        }
+    }
+
+    /// The workspaces need drawing again, wherever they are
+    fn strips_dirty(&mut self) {
+        if rail::shown(&self.theme) {
+            self.bars.iter_mut().for_each(BarSurf::rail_dirty);
+        } else {
             self.bars_dirty();
         }
     }
 
     /// The focused window's class: the bars show its program's name
     fn set_app(&mut self, class: String) {
-        self.model.app = Some(appname::of(&class));
+        self.model.app = Some(appname::of(&class).name);
         self.app_class = class;
+        self.close_app_menu();
         if self.theme.has(theme::Module::Window) {
             self.bars_dirty();
         }
-    }
-
-    /// The slots shown, 1 up to the highest in use or always shown; the same on every bar
-    fn ws_last(&self) -> i32 {
-        let ws = &self.model.ws;
-        let shown = ws.per_monitor.iter().map(|(_, id)| *id);
-        ws.occupied.iter().copied().chain([ws.active]).chain(shown).max().unwrap_or(1).max(self.theme.ws.shown)
     }
 
     fn ws_busy(&self, now: f64) -> bool {
@@ -1204,7 +1266,7 @@ impl App {
     /// workspace active); while any moves, a timer redraws the bars
     fn retarget_ws(&mut self) {
         let now = self.secs();
-        let last = self.ws_last();
+        let last = self.model.ws.last(self.theme.ws.shown);
         let mut ws = self.model.ws.clone();
         for b in &mut self.bars {
             ws.active = b.ws_active;
@@ -1217,7 +1279,7 @@ impl App {
             self.ws_timer = self
                 .handle
                 .insert_source(Timer::from_duration(WS_FRAME), |_, _, app| {
-                    app.bars_dirty();
+                    app.strips_dirty();
                     if app.ws_busy(app.secs()) {
                         TimeoutAction::ToDuration(WS_FRAME)
                     } else {
@@ -1267,6 +1329,13 @@ impl App {
             self.frame_check = false;
             self.reconcile_frame();
         }
+        // the program's menu went: its name in the bar is no longer lit
+        if !self.menu.as_ref().is_some_and(|m| matches!(m.from, MenuFrom::App(_))) {
+            for b in self.bars.iter_mut().filter(|b| b.app_menu) {
+                b.app_menu = false;
+                b.dirty = true;
+            }
+        }
         self.draw_frames();
         let mut drew = false;
         let asked = self.secs();
@@ -1309,7 +1378,7 @@ impl App {
             p.hits = popup::draw_centre(&mut ctx, w, h, &p.cards, dnd, self.centre_scroll, p.hover);
             p.panel.present(&self.g.shm);
         }
-        let (now, last) = (self.secs(), self.ws_last());
+        let (now, last) = (self.secs(), self.model.ws.last(self.theme.ws.shown));
         let focused = self.model.ws.active;
         for i in 0..self.bars.len() {
             let b = &mut self.bars[i];
@@ -1346,6 +1415,7 @@ impl App {
             // its own display's workspace, for this bar only
             self.model.ws.active = b.ws_active;
             self.model.here.clone_from(&b.name);
+            self.model.app_menu = b.app_menu;
             // the tabbies are drawn after, over a kept copy of the bar under them
             self.model.tabby = None;
             self.art.docked_at.clear();
@@ -1354,10 +1424,17 @@ impl App {
                 self.model.ws_slots.clear(); // drawn still from the theme
             }
             let s = b.panel.scale();
-            let len = if self.theme.vertical() { b.panel.h } else { b.panel.w } as f32;
+            let len = b.panel.w as f32;
+            let geo = b.geo(&self.theme);
+            let side_h = b.frames.first().map_or(0.0, |f| f.panel.h as f32);
             let pm = b.panel.canvas();
             let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
-            b.hits = bar::draw(&mut ctx, len, &self.model, b.hover);
+            let y = if self.theme.bottom() { side_h } else { 0.0 };
+            b.hits = bar::draw(&mut ctx, len, &self.model, b.hover, |c| {
+                if let Some(g) = geo {
+                    rail::draw(c, &self.model, b.rail_hover, &g, (0.0, y));
+                }
+            });
             b.under.clear();
             if let Some(pose) = b.tabby {
                 for (x, y, w) in std::mem::take(&mut self.art.docked_at) {
@@ -1377,78 +1454,23 @@ impl App {
             }
             b.panel.present(&self.g.shm);
             self.model.ws.active = focused;
-            self.place_tooltip(i);
         }
-        for b in &mut self.bars {
-            if let Some(p) = b.tooltip.as_mut().filter(|p| p.dirty && p.panel.configured) {
-                p.dirty = false;
-                let (s, w, h) = (p.panel.scale(), p.panel.w as f32, p.panel.h as f32);
-                let pm = p.panel.canvas();
-                let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
-                bar::draw_tooltip(&mut ctx, w, h, &p.text);
-                p.panel.present(&self.g.shm);
-            }
-        }
-        if self.pack_menu.as_ref().is_some_and(|m| m.dirty && m.panel.configured) {
-            let current = self.pack_menu.as_ref().and_then(|m| self.menu_current(&m.items));
-            let m = self.pack_menu.as_mut().unwrap();
+        if self.menu.as_ref().is_some_and(|m| m.dirty && m.panel.configured) {
+            let (current, workspace) = match self.menu.as_ref().map(|m| (&m.from, &m.items)) {
+                Some((MenuFrom::App(w), _)) => (None, w.workspace()),
+                Some((_, items)) => (self.menu_current(items), 0),
+                None => (None, 0),
+            };
+            let m = self.menu.as_mut().unwrap();
             m.dirty = false;
             let (s, w, h) = (m.panel.scale(), m.panel.w as f32, m.panel.h as f32);
             let pm = m.panel.canvas();
             let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
-            menu::draw(&mut ctx, w, h, &m.items, current, m.hover);
+            menu::draw(&mut ctx, w, h, &m.items, m.round, menu::Marks { current, workspace, hover: m.hover });
             m.panel.present(&self.g.shm);
         }
     }
 
-    /// Shows the hover details of a vertical bar in a tooltip beside the item, or takes it away
-    fn place_tooltip(&mut self, i: usize) {
-        let t = &self.theme;
-        let b = &self.bars[i];
-        let want = t.vertical().then(|| {
-            let hover = b.hover?;
-            let text = bar::detail(t, &self.model, Some(hover))?;
-            let (y0, y1) = b.hits.span(hover)?;
-            Some((text, (y0 + y1) / 2.0))
-        });
-        let Some(Some((text, mid))) = want else {
-            self.bars[i].tooltip = None;
-            return;
-        };
-        let s = b.panel.scale();
-        let tw = (self.text.width(&text, t.text_size * s) / s).ceil() as u32;
-        let (w, h) = (tw + 20, 28);
-        let top = (mid - h as f32 / 2.0).max(0.0).round() as i32;
-        let side = if t.edge == theme::Edge::Left { Anchor::LEFT } else { Anchor::RIGHT };
-        match self.bars[i].tooltip.as_mut() {
-            Some(p) => {
-                p.panel.layer.set_margin(top, 6, 0, 6);
-                p.panel.resize(w, h);
-                p.panel.surface().commit();
-                if p.text != text {
-                    p.text = text;
-                    p.dirty = true;
-                }
-            }
-            None => {
-                let panel = Panel::new_on(
-                    &self.g,
-                    &self.qh,
-                    panel::Spec {
-                        namespace: "bongobar-tooltip",
-                        layer: Layer::Overlay,
-                        anchor: Anchor::TOP | side,
-                        size: (w, h),
-                        exclusive: 0,
-                        margin: (top, 6, 0, 6),
-                        keyboard: KeyboardInteractivity::None,
-                    },
-                    Some(&self.bars[i].output),
-                );
-                self.bars[i].tooltip = Some(Tooltip { panel, text, dirty: true });
-            }
-        }
-    }
 }
 
 /// The part of `pm` inside `r`, clipped to it
@@ -1461,13 +1483,7 @@ fn pm_rect(pm: &tiny_skia::Pixmap, r: tiny_skia::IntRect) -> Option<tiny_skia::P
 }
 
 fn bar_anchor(t: &theme::Theme) -> Anchor {
-    use theme::Edge;
-    match t.edge {
-        Edge::Top => Anchor::LEFT | Anchor::RIGHT | Anchor::TOP,
-        Edge::Bottom => Anchor::LEFT | Anchor::RIGHT | Anchor::BOTTOM,
-        Edge::Left => Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT,
-        Edge::Right => Anchor::TOP | Anchor::BOTTOM | Anchor::RIGHT,
-    }
+    Anchor::LEFT | Anchor::RIGHT | if t.bottom() { Anchor::BOTTOM } else { Anchor::TOP }
 }
 
 fn bar_spec(t: &theme::Theme) -> Spec {
@@ -1475,16 +1491,33 @@ fn bar_spec(t: &theme::Theme) -> Spec {
         namespace: "bongobar",
         layer: Layer::Top,
         anchor: bar_anchor(t),
-        size: bar_size(t),
-        exclusive: t.thickness() as i32,
+        size: (0, t.height),
+        exclusive: t.height as i32,
         margin: (0, 0, 0, 0),
         keyboard: KeyboardInteractivity::None,
     }
 }
 
-/// The bar's requested size: its thickness across, the compositor's choice along
-fn bar_size(t: &theme::Theme) -> (u32, u32) {
-    if t.vertical() { (t.width, 0) } else { (0, t.height) }
+/// How the program's menu sits for a name starting at `x0` in the bar: against the bar, and which
+/// of its corners are round (none against the bar or the frame)
+fn app_menu_place(t: &theme::Theme, x0: f32) -> (Anchor, [bool; 4]) {
+    let open = app_menu_x(t, x0) as f32 > t.frame_width as f32 || !t.frame;
+    if t.bottom() {
+        (Anchor::BOTTOM | Anchor::LEFT, [open, true, false, false])
+    } else {
+        (Anchor::TOP | Anchor::LEFT, [false, false, true, open])
+    }
+}
+
+/// Where the menu, `w` wide, starts for a name from `x0` to `x1`: with it, or in the bar's centre
+/// centred under it
+fn app_menu_start(t: &theme::Theme, (x0, x1): (f32, f32), w: f32) -> f32 {
+    if t.centre.contains(&theme::Module::Window) { (x0 + x1 - w) / 2.0 } else { x0 }
+}
+
+/// Its left edge: under the name, but not over the frame
+fn app_menu_x(t: &theme::Theme, x0: f32) -> i32 {
+    if t.frame { (x0.round() as i32).max(t.frame_width as i32) } else { x0.round() as i32 }
 }
 
 /// Toasts: in the corner on the notifications' side, at the bar's edge of the screen
@@ -1515,16 +1548,17 @@ fn snapshot(path: &str, hover: Option<&str>) {
     let mut text = draw::Text::load(&font).expect("font");
     let net = sys::net();
     let model = bar::Model {
-        time: clock::format(theme.time_format()),
+        time: clock::format(theme.clock_format.as_str()),
         date: clock::format(&theme.date_format),
         // the live ones under Hyprland, else a sample: on 2, windows on 1, 2 and 4
         ws: hypr::workspaces().filter(|_| hover != Some("displays")).unwrap_or_else(|| hypr::Workspaces {
-            occupied: vec![1, 2, 4, 7],
+            occupied: vec![1, 2, 4, 5, 6, 7, 10],
             active: 2,
             per_monitor: Vec::new(),
             homes: (1..=10).map(|i| (i, if i < 6 { "eDP-1" } else { "HDMI-A-1" }.to_string())).collect(),
         }),
-        app: Some(appname::of(&hypr::active_class())),
+        app: Some(appname::of("brave-browser").name),
+        app_menu: true,
         battery: sys::battery(),
         ssid: if matches!(net, sys::Net::Wifi(_)) { sys::ssid() } else { None },
         net,
@@ -1540,8 +1574,8 @@ fn snapshot(path: &str, hover: Option<&str>) {
         laptop_kb: Some(false),
     };
     let mut art = art::Art::new(icon_font(&theme));
-    let s = 1.25_f32;
-    let (w, h, len) = if theme.vertical() { (theme.width as f32, 1000.0, 1000.0) } else { (2048.0, theme.height as f32, 2048.0) };
+    let s = 4.0_f32 / 3.0;
+    let (w, h) = (1920.0_f32, theme.height as f32);
     let mut pm = tiny_skia::Pixmap::new((w * s) as u32, (h * s).ceil() as u32).expect("pixmap");
     let hover = match hover {
         Some("clock") => Some(bar::Hit::Clock),
@@ -1554,43 +1588,57 @@ fn snapshot(path: &str, hover: Option<&str>) {
         None => None,
     };
     let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
-    bar::draw(&mut ctx, len, &model, hover);
+    let screen_h = 1200.0_f32;
+    let geo = rail::shown(&theme).then(|| rail::Geo::new(&theme, w, screen_h));
+    let hits = bar::draw(&mut ctx, w, &model, hover, |c| {
+        if let Some(g) = &geo {
+            rail::draw(c, &model, hover, g, (0.0, if theme.bottom() { screen_h - h } else { 0.0 }));
+        }
+    });
     pm.save_png(path).expect("png");
-    if theme.vertical()
-        && let Some(d) = bar::detail(&theme, &model, hover)
+    // The whole screen: the bar, the frame with the workspaces, and the program's menu
     {
-        let tw = (text.width(&d, theme.text_size * s) / s).ceil() + 20.0;
-        let mut pm = tiny_skia::Pixmap::new((tw * s) as u32, (28.0 * s) as u32).expect("pixmap");
-        let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
-        bar::draw_tooltip(&mut ctx, tw, 28.0, &d);
-        pm.save_png(path.replace(".png", "-tooltip.png")).expect("png");
-    }
-
-    // One switch, workspace 2 to 4, at five moments of its animation: one bar per row (one per
-    // column on a side bar), from the bar's start to past the workspaces
-    {
-        let (a, b) = (model.ws.clone(), hypr::Workspaces { active: 4, ..model.ws.clone() });
-        let last = a.occupied.iter().copied().chain([a.active, 4]).max().unwrap_or(1).max(theme.ws.shown);
-        let mut anim = wsanim::Anim::new(1.0);
-        for (ws, at) in [(&a, 0.0), (&b, 10.0)] {
-            for id in 1..=last {
-                anim.set(id, theme.ws.target(wsanim::state(ws, id), id), at);
+        use theme::Edge;
+        let sh = screen_h;
+        let (band, side_h) = (theme.frame_width as f32, sh - h);
+        let px = |v: f32| (v * s).round() as i32;
+        let new = |w: f32, h: f32| tiny_skia::Pixmap::new((w * s).ceil() as u32, (h * s).ceil() as u32).expect("pixmap");
+        let mut screen = new(w, sh);
+        draw::clear(&mut screen, draw::Rgba::hex(0x4a5a6a));
+        let bottom = theme.bottom();
+        let top = if bottom { 0.0 } else { h };
+        art::blit(&mut screen, &pm, 0, if bottom { px(sh - h) } else { 0 });
+        if theme.frame {
+            for (edge, corners) in frame::edges(theme.edge) {
+                let across = frame::across(theme.frame_width, theme.frame_radius, corners) as f32;
+                let (fw, fh) = if corners { (across, side_h) } else { (w - 2.0 * band, across) };
+                let mut f = new(fw, fh);
+                frame::draw(&mut f, theme.edge, edge, corners, (fw, fh), band, theme.frame_radius, theme.bg);
+                if let Some(g) = &geo {
+                    let mut ctx = bar::Ctx { pm: &mut f, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
+                    rail::draw(&mut ctx, &model, hover, g, g.origin(edge, fw, fh));
+                }
+                let (x, y) = match edge {
+                    Edge::Left => (0.0, top),
+                    Edge::Right => (w - fw, top),
+                    Edge::Top => (band, 0.0),
+                    Edge::Bottom => (band, sh - fh),
+                };
+                art::blit(&mut screen, &f, px(x), px(y));
             }
         }
-        let cut = 820.0_f32.min(len);
-        let (cw, ch) = if theme.vertical() { (w, cut) } else { (cut, h) };
-        let steps = [0.0, 0.25, 0.5, 0.75, 1.0];
-        let (sw, sh) = if theme.vertical() { (cw * 5.0, ch) } else { (cw, ch * 5.0) };
-        let mut strip = tiny_skia::Pixmap::new((sw * s).ceil() as u32, (sh * s).ceil() as u32).expect("pixmap");
-        for (i, k) in steps.into_iter().enumerate() {
-            let m = bar::Model { ws: b.clone(), ws_slots: (1..=last).filter_map(|id| anim.slot(id, 10.0 + k)).collect(), ..bar::Model::default() };
-            let mut one = tiny_skia::Pixmap::new((w * s) as u32, (h * s).ceil() as u32).expect("pixmap");
-            let mut ctx = bar::Ctx { pm: &mut one, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
-            bar::draw(&mut ctx, len, &m, None);
-            let (dx, dy) = if theme.vertical() { (i as f32 * cw * s, 0.0) } else { (0.0, i as f32 * ch * s) };
-            strip.draw_pixmap(dx as i32, dy as i32, one.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+        if let Some(span) = hits.span(bar::Hit::Window) {
+            let win = hypr::Window::default();
+            let items = menu::app_items(&appname::of("brave-browser").actions, &win, &model.ws.groups(10), &[("HDMI-A-1".into(), 7)]);
+            let (mw, mh) = menu::size(&mut text, s, theme.text_size, &items);
+            let (mw, mh) = (mw as f32, mh as f32);
+            let x0 = app_menu_start(&theme, span, mw);
+            let mut f = new(mw, mh);
+            let mut ctx = bar::Ctx { pm: &mut f, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
+            menu::draw(&mut ctx, mw, mh, &items, app_menu_place(&theme, x0).1, menu::Marks { workspace: 2, hover: Some((1, 0)), ..Default::default() });
+            art::blit(&mut screen, &f, px(app_menu_x(&theme, x0) as f32), px(if bottom { sh - h - mh } else { h }));
         }
-        strip.save_png(path.replace(".png", "-ws-anim.png")).expect("png");
+        screen.save_png(path.replace(".png", "-screen.png")).expect("png");
     }
 
     // The popups, with made-up notifications, next to it
@@ -1764,7 +1812,7 @@ fn main() {
         exit: false,
         sound_on: false,
         sound_pick: None,
-        pack_menu: None,
+        menu: None,
         sound_tx: None,
     };
     if let Ok(mut st) = app.notifs.lock() {
@@ -1816,7 +1864,7 @@ fn main() {
 
     match if app.hyprland { hypr::events() } else { Err(std::io::Error::other("not Hyprland")) } {
         Ok(stream) => {
-            app.set_app(hypr::active_class());
+            app.set_app(hypr::active_window().class);
             handle
                 .insert_source(Generic::new(stream, Interest::READ, Mode::Level), |_, stream, app| {
                     use std::io::Read;
@@ -1881,8 +1929,8 @@ fn main() {
         .insert_source(key_rx, move |ev, _, app| {
             match ev {
                 ChanEvent::Msg(keys::Msg::Press) => {
-                    // typing puts the pack menu away
-                    app.pack_menu = None;
+                    // typing puts a menu away
+                    app.menu = None;
                     let now = app.secs();
                     app.mood.press(now, app.critters.wpm);
                 }
@@ -1968,8 +2016,6 @@ impl LayerShellHandler for App {
         if let Some(i) = self.bars.iter().position(|b| &b.panel.layer == layer) {
             // its display went
             self.bars.remove(i);
-        } else if let Some(b) = self.bars.iter_mut().find(|b| b.tooltip.as_ref().is_some_and(|p| &p.panel.layer == layer)) {
-            b.tooltip = None;
         } else if let Some(b) = self.bars.iter_mut().find(|b| b.frames.iter().any(|f| &f.panel.layer == layer)) {
             // made again while its bar is there
             b.frames.clear();
@@ -1979,8 +2025,8 @@ impl LayerShellHandler for App {
             self.centre = None;
         } else if self.toasts.as_ref().is_some_and(|p| &p.panel.layer == layer) {
             self.toasts = None;
-        } else if self.pack_menu.as_ref().is_some_and(|m| &m.panel.layer == layer) {
-            self.pack_menu = None;
+        } else if self.menu.as_ref().is_some_and(|m| &m.panel.layer == layer) {
+            self.menu = None;
         } else {
             self.floaters.retain(|f| &f.panel.layer != layer);
         }
@@ -1999,16 +2045,11 @@ impl LayerShellHandler for App {
                 b.dirty = true;
                 return;
             }
-            if let Some(p) = b.tooltip.as_mut().filter(|p| &p.panel.layer == layer) {
-                (p.panel.w, p.panel.h) = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
-                p.panel.configured = true;
-                p.dirty = true;
-                return;
-            }
             if let Some(f) = b.frames.iter_mut().find(|f| &f.panel.layer == layer) {
                 (f.panel.w, f.panel.h) = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
                 f.panel.configured = true;
-                f.dirty = true;
+                // the workspaces' line needs every part's size
+                b.rail_dirty();
                 return;
             }
         }
@@ -2024,7 +2065,7 @@ impl LayerShellHandler for App {
                 p.dirty = true;
             }
         }
-        if let Some(m) = self.pack_menu.as_mut().filter(|m| &m.panel.layer == layer) {
+        if let Some(m) = self.menu.as_mut().filter(|m| &m.panel.layer == layer) {
             (m.panel.w, m.panel.h) = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
             m.panel.configured = true;
             m.dirty = true;
@@ -2078,7 +2119,8 @@ impl PointerHandler for App {
                 Some(w @ (Surf::Toasts | Surf::Centre)) => self.popup_pointer(w, ev),
                 Some(Surf::Floater(i)) => self.floater_pointer(i, ev),
                 Some(Surf::Menu) => self.menu_pointer(ev),
-                Some(Surf::Tooltip(_) | Surf::Frame(..)) | None => {}
+                Some(Surf::Frame(i, j)) => self.rail_pointer(i, j, ev),
+                None => {}
             }
         }
     }
@@ -2088,7 +2130,7 @@ impl App {
     fn bar_pointer(&mut self, i: usize, ev: &PointerEvent) {
         let hover = match ev.kind {
             PointerEventKind::Leave { .. } => None,
-            _ => self.bars[i].hits.at(if self.theme.vertical() { ev.position.1 } else { ev.position.0 } as f32),
+            _ => self.bars[i].hits.at(ev.position.0 as f32),
         };
         if hover != self.bars[i].hover {
             self.bars[i].hover = hover;
@@ -2096,6 +2138,10 @@ impl App {
             if hover == Some(bar::Hit::Wifi) && self.model.ssid.is_none() && matches!(self.model.net, sys::Net::Wifi(_)) {
                 self.model.ssid = sys::ssid();
             }
+        }
+        // on to another item: the program's menu goes
+        if hover.is_some_and(|h| h != bar::Hit::Window) {
+            self.close_app_menu();
         }
         // rubbing the pointer over the docked tabbies pets them
         let now = self.secs();
@@ -2110,6 +2156,7 @@ impl App {
             PointerEventKind::Press { button: BTN_LEFT, .. } => match hover {
                 Some(bar::Hit::Workspace(id)) => self.focus_workspace(id),
                 Some(bar::Hit::Cat) => self.critters_click(i),
+                Some(bar::Hit::Window) => self.open_app_menu(i),
                 Some(bar::Hit::Notifs) => self.open_centre(self.centre.is_none()),
                 Some(bar::Hit::LaptopKb) => {
                     if let Err(e) = self.set_laptop_kb(None) {
@@ -2119,14 +2166,37 @@ impl App {
                 _ => {}
             },
             PointerEventKind::Press { button: BTN_RIGHT | BTN_MIDDLE, .. } if hover == Some(bar::Hit::Notifs) => self.toggle_dnd(),
-            PointerEventKind::Axis { vertical, .. } => {
-                let on_ws = matches!(hover, Some(bar::Hit::Workspace(_) | bar::Hit::Workspaces));
-                let d = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute };
-                if on_ws && d != 0.0 {
-                    self.step_workspace(if d > 0.0 { 1 } else { -1 });
-                }
+            _ => self.scroll_workspaces(hover, ev),
+        }
+    }
+
+    /// Scrolling over the workspaces, in the bar or on the frame, steps through them
+    fn scroll_workspaces(&self, hover: Option<bar::Hit>, ev: &PointerEvent) {
+        if let PointerEventKind::Axis { vertical, .. } = ev.kind
+            && matches!(hover, Some(bar::Hit::Workspace(_) | bar::Hit::Workspaces))
+        {
+            let d = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute };
+            if d != 0.0 {
+                self.step_workspace(if d > 0.0 { 1 } else { -1 });
             }
-            _ => {}
+        }
+    }
+
+    /// The pointer on edge `j` of bar `i`'s frame: only sides with workspaces take it
+    fn rail_pointer(&mut self, i: usize, j: usize, ev: &PointerEvent) {
+        let b = &mut self.bars[i];
+        let side = (b.frames[j].edge == theme::Edge::Right) as usize;
+        let hover = match ev.kind {
+            PointerEventKind::Leave { .. } => None,
+            _ => b.rail_hits[side].at(ev.position.1 as f32),
+        };
+        if hover != b.rail_hover {
+            b.rail_hover = hover;
+            b.rail_dirty();
+        }
+        match (&ev.kind, hover) {
+            (PointerEventKind::Press { button: BTN_LEFT, .. }, Some(bar::Hit::Workspace(id))) => self.focus_workspace(id),
+            _ => self.scroll_workspaces(hover, ev),
         }
     }
 
@@ -2255,7 +2325,7 @@ impl App {
             return;
         }
         let PointerEventKind::Press { button: BTN_LEFT, .. } = ev.kind else { return };
-        self.pack_menu = None;
+        self.menu = None;
         let (id, size) = (f.id.clone(), f.size);
         match hover {
             Some(float::FHit::Body) => f.drag = Some(Drag::Move { gx: px, gy: py }),
@@ -2347,20 +2417,49 @@ impl App {
                     },
                     Some(&b.output),
                 );
-                // clicks go through to whatever is under it
-                panel.set_input(&self.g, (0, 0, 0, 0));
                 b.frames.push(FrameSurf { panel, edge, corners, dirty: true });
             }
         }
     }
 
     fn draw_frames(&mut self) {
+        let (now, last) = (self.secs(), self.model.ws.last(self.theme.ws.shown));
+        let focused = self.model.ws.active;
         let t = &self.theme;
         for b in &mut self.bars {
+            let geo = b.geo(t);
             for f in b.frames.iter_mut().filter(|f| f.dirty && f.panel.configured) {
                 f.dirty = false;
                 let (w, h) = (f.panel.w as f32, f.panel.h as f32);
-                frame::draw(f.panel.canvas(), f.edge, f.corners, (w, h), t.frame_width as f32, t.frame_radius, t.bg);
+                let band = t.frame_width as f32;
+                frame::draw(f.panel.canvas(), t.edge, f.edge, f.corners, (w, h), band, t.frame_radius, t.bg);
+                // clicks go through to whatever is under it, but for a side with workspaces
+                let mut input = (0, 0, 0, 0);
+                if let Some(g) = geo {
+                    self.model.ws.active = b.ws_active;
+                    self.model.ws_slots = (1..=last).filter_map(|id| b.ws_anim.slot(id, now)).collect();
+                    if self.model.ws_slots.len() != last as usize {
+                        self.model.ws_slots.clear(); // drawn still from the theme
+                    }
+                    let s = f.panel.scale();
+                    let origin = g.origin(f.edge, w, h);
+                    let mut ctx = bar::Ctx { pm: f.panel.canvas(), text: &mut self.text, s, theme: t, art: &mut self.art, dry: false };
+                    rail::draw(&mut ctx, &self.model, b.rail_hover, &g, origin);
+                    let side = match f.edge {
+                        theme::Edge::Left => Some((rail::Side::Left, 0.0)),
+                        theme::Edge::Right => Some((rail::Side::Right, w - band)),
+                        _ => None,
+                    };
+                    if let Some((side, x)) = side {
+                        let hits = rail::hits(t, &self.model, &g, side, origin.1, h);
+                        if !hits.items.is_empty() {
+                            input = (x as i32, 0, band as i32, h as i32);
+                        }
+                        b.rail_hits[side as usize] = hits;
+                    }
+                    self.model.ws.active = focused;
+                }
+                f.panel.set_input(&self.g, input);
                 f.panel.present(&self.g.shm);
             }
         }

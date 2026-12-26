@@ -30,7 +30,8 @@ over it.
   Under Hyprland each display's workspaces sit in a pill of their own, labelled with the display's
   name, as the workspace rules assign them (`split`); the pills are equally long.
 - **Focused window** (`window` in `[layout]`, off by default): its program's name, from its
-  `.desktop` file. Hyprland only, on a bar at the top or bottom.
+  `.desktop` file. Click it for a menu: the program's own actions from that file (New Window, ...),
+  then float, fullscreen, move to another display or workspace, and close. Hyprland only.
 - **Clock** (centre by default): any `date` format; hover for the date.
 - **Right by default:** the docked tabby with words per minute, Wi-Fi, battery and the bell.
 - **Laptop keyboard switch** (`laptop_keyboard` in `[layout]`, off by default): shown while an
@@ -38,12 +39,13 @@ over it.
   external one on top; it comes back on by itself when the last external keyboard goes, or if
   bongobar exits. It grabs the laptop keyboard's `/dev/input` devices, so it works under any
   compositor. `bongobar ipc laptop-keyboard [on|off|toggle]`.
-- **Layout:** the bar runs along the top, bottom, left or right edge (`bar.position`). Any item can
-  go left, centre or right (top, middle, bottom on a side bar), in any order, or be left out. On a
-  side bar items stack, the clock splits over two lines and hover details show in a tooltip.
+- **Layout:** the bar runs along the top or bottom edge (`bar.position`). Any item can go left,
+  centre or right, in any order, or be left out.
 - **Frame** (`bar.frame`, off by default): a band in the bar's colour along the other three
   screen edges, rounded on the inside, so the bar and the frame ring the screen. Windows stay
-  within it; clicks pass through it.
+  within it; clicks pass through it. The workspaces move to its sides
+  (`workspaces.on_frame`): the first display's down the left, an external one's down the right, a
+  line that bends round the corners into the bar. Click and scroll there as in the bar.
 - **Notifications:** an `org.freedesktop.Notifications` server.
   - Toasts appear in the top corner on the notifications' side (`notifications.position`), and
     the centre runs the height of that side. Both sit flush against the bar and the screen edge,

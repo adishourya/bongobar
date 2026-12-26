@@ -72,11 +72,9 @@ struct File {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct BarFile {
-    /// Thickness of a bar at the top or bottom
+    /// Its thickness
     height: u32,
-    /// Thickness of a bar on the left or right
-    width: u32,
-    /// "top", "bottom", "left" or "right"
+    /// "top" or "bottom"
     position: String,
     /// Space between the screen edges and the first/last item
     padding: f32,
@@ -92,7 +90,6 @@ impl Default for BarFile {
     fn default() -> Self {
         BarFile {
             height: 34,
-            width: 44,
             position: "top".into(),
             padding: 8.0,
             text_size: 13.0,
@@ -120,7 +117,7 @@ impl Default for LayoutFile {
     }
 }
 
-/// The screen edge the bar runs along
+/// A screen edge: the bar runs along the top or bottom, the frame along the rest
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Edge {
     Top,
@@ -134,9 +131,7 @@ impl Edge {
         Ok(match s.to_ascii_lowercase().as_str() {
             "top" => Edge::Top,
             "bottom" => Edge::Bottom,
-            "left" => Edge::Left,
-            "right" => Edge::Right,
-            _ => return Err(format!("bar.position must be \"top\", \"bottom\", \"left\" or \"right\", not \"{s}\"")),
+            _ => return Err(format!("bar.position must be \"top\" or \"bottom\", not \"{s}\"")),
         })
     }
 }
@@ -250,8 +245,6 @@ impl Default for ColoursFile {
 struct ClockFile {
     /// strftime, as in `date +FORMAT`
     format: String,
-    /// For a bar on the left or right: a line break stacks the parts
-    vertical_format: String,
     date_format: String,
     size: f32,
     /// Show the date beside the time when the pointer is on it
@@ -261,7 +254,7 @@ struct ClockFile {
 
 impl Default for ClockFile {
     fn default() -> Self {
-        ClockFile { format: "%H:%M".into(), vertical_format: "%H\n%M".into(), date_format: "%a %-d %b".into(), size: 14.0, date_on_hover: true, colour: None }
+        ClockFile { format: "%H:%M".into(), date_format: "%a %-d %b".into(), size: 14.0, date_on_hover: true, colour: None }
     }
 }
 
@@ -277,7 +270,7 @@ struct WindowFile {
 
 impl Default for WindowFile {
     fn default() -> Self {
-        WindowFile { width: 130.0, size: None, colour: None }
+        WindowFile { width: 200.0, size: None, colour: None }
     }
 }
 
@@ -296,6 +289,8 @@ struct WsFile {
     label_font: Option<String>,
     /// A pill per display around its own workspaces, all the same length, labelled with its name
     split: bool,
+    /// With the frame on, along its left band instead of in the bar
+    on_frame: bool,
     split_colour: Option<Colour>,
     split_label_size: f32,
     active: StateFile,
@@ -312,6 +307,7 @@ impl Default for WsFile {
             hover: None,
             label_font: None,
             split: true,
+            on_frame: true,
             split_colour: None,
             split_label_size: 11.0,
             active: StateFile::default(),
@@ -448,7 +444,6 @@ pub struct Theme {
 
     pub font: String,
     pub height: u32,
-    pub width: u32,
     pub edge: Edge,
     pub frame: bool,
     pub frame_width: u32,
@@ -461,7 +456,6 @@ pub struct Theme {
     pub gap: f32,
 
     pub clock_format: String,
-    pub clock_vertical_format: String,
     pub date_format: String,
     pub clock_size: f32,
     pub date_on_hover: bool,
@@ -523,6 +517,7 @@ pub struct WsTheme {
     /// The pill around each display's workspaces; None: one plain strip
     pub split: Option<Rgba>,
     pub split_label: f32,
+    pub on_frame: bool,
 }
 
 impl WsTheme {
@@ -589,6 +584,7 @@ impl Theme {
             hover: Some(ws.hover.unwrap_or(if ws.split { k.pill_hover } else { k.pill }).0).filter(|c| c.3 > 0),
             split: ws.split.then(|| ws.split_colour.unwrap_or(k.pill).0),
             split_label: ws.split_label_size.clamp(6.0, 64.0),
+            on_frame: ws.on_frame,
         };
         let position = |s: &str, a: &str, b: &str, what: &str| -> Result<bool, String> {
             match s.to_ascii_lowercase() {
@@ -613,7 +609,6 @@ impl Theme {
 
             font: f.font.0.clone(),
             height: f.bar.height.clamp(16, 200),
-            width: f.bar.width.clamp(16, 300),
             edge: Edge::parse(&f.bar.position)?,
             padding: f.bar.padding.max(0.0),
             text_size: f.bar.text_size.clamp(6.0, 64.0),
@@ -623,14 +618,13 @@ impl Theme {
             gap: f.layout.gap.max(0.0),
 
             clock_format: f.clock.format.clone(),
-            clock_vertical_format: f.clock.vertical_format.clone(),
             date_format: f.clock.date_format.clone(),
             clock_size: f.clock.size.clamp(6.0, 96.0),
             date_on_hover: f.clock.date_on_hover,
             clock: or(f.clock.colour, k.text),
 
             window_w: f.window.width.clamp(20.0, 1000.0),
-            window_size: f.window.size.unwrap_or(f.bar.text_size - 1.0).clamp(6.0, 64.0),
+            window_size: f.window.size.unwrap_or(f.bar.text_size).clamp(6.0, 64.0),
             window: or(f.window.colour, k.text_dim),
 
             ws: ws_theme,
@@ -685,26 +679,12 @@ impl Theme {
 
     /// Whether the clock shows seconds, so it must tick every second
     pub fn clock_has_seconds(&self) -> bool {
-        let f = [self.time_format(), &self.date_format];
+        let f = [&self.clock_format, &self.date_format];
         ["%S", "%s", "%T", "%r", "%X", "%c"].iter().any(|s| f.iter().any(|f| f.contains(s)))
-    }
-
-    /// The clock's format for the bar as it stands
-    pub fn time_format(&self) -> &str {
-        if self.vertical() { &self.clock_vertical_format } else { &self.clock_format }
-    }
-
-    pub fn vertical(&self) -> bool {
-        matches!(self.edge, Edge::Left | Edge::Right)
     }
 
     pub fn bottom(&self) -> bool {
         self.edge == Edge::Bottom
-    }
-
-    /// The bar's thickness across its length
-    pub fn thickness(&self) -> u32 {
-        if self.vertical() { self.width } else { self.height }
     }
 }
 
@@ -803,9 +783,8 @@ mod tests {
         assert!(Theme::parse("[workspaces.empty]\nlabel = \"dot\"").unwrap_err().contains("shape now"));
         assert!(Theme::parse("[workspaces.active]\nlenght = 3").unwrap_err().contains("lenght"));
         assert!(Theme::parse("[bar]\nposition = \"side\"").unwrap_err().contains("bar.position"));
-        let v = Theme::parse("[bar]\nposition = \"Left\"").unwrap();
-        assert!(v.vertical() && !v.bottom());
-        assert_eq!((v.thickness(), v.time_format()), (44, "%H\n%M"));
+        assert!(Theme::parse("[bar]\nposition = \"left\"").unwrap_err().contains("bar.position"));
+        assert!(Theme::parse("[bar]\nposition = \"Bottom\"").unwrap().bottom());
         assert!(Theme::parse("[bar]\nheigth = 30").unwrap_err().contains("heigth"));
         assert!(Theme::parse("[colours]\ntext = \"red\"").unwrap_err().contains("not a colour"));
     }
