@@ -895,7 +895,7 @@ impl App {
         let res = if on {
             sound::find(self.sound_pack()).map(|dir| {
                 if let Some(tx) = &self.sound_tx {
-                    sound::start(dir, self.theme.sound_volume, self.theme.sound_release, tx.clone());
+                    sound::start(dir, self.theme.sound_volume, self.theme.sound_release, self.theme.sound_latency, tx.clone());
                 }
             })
         } else {
@@ -1049,7 +1049,11 @@ impl App {
             self.sound_pick = None;
             self.save_sound();
         }
-        if self.sound_on && (self.theme.sound_pack != old.sound_pack || self.theme.sound_release != old.sound_release) {
+        if self.sound_on
+            && (self.theme.sound_pack != old.sound_pack
+                || self.theme.sound_release != old.sound_release
+                || self.theme.sound_latency != old.sound_latency)
+        {
             if let Err(e) = self.set_sound(true) {
                 self.toast("Switch sounds off", e, "bongobar-sound");
             }

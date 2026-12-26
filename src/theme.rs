@@ -367,13 +367,15 @@ struct SoundsFile {
     volume: u32,
     /// Key-up sounds, where the pack has them
     release: bool,
+    /// Milliseconds of sound queued ahead: lower is a quicker sound, too low crackles
+    latency: u32,
     /// Packs to fetch when missing: "all", bundled names, https:// zips
     download: Downloads,
 }
 
 impl Default for SoundsFile {
     fn default() -> Self {
-        SoundsFile { pack: String::new(), volume: 60, release: true, download: Downloads::List(Vec::new()) }
+        SoundsFile { pack: String::new(), volume: 60, release: true, latency: 20, download: Downloads::List(Vec::new()) }
     }
 }
 
@@ -459,6 +461,7 @@ pub struct Theme {
     pub sound_pack: String,
     pub sound_volume: u32,
     pub sound_release: bool,
+    pub sound_latency: u32,
     pub sound_download: Vec<String>,
 
     pub notifs_left: bool,
@@ -610,6 +613,7 @@ impl Theme {
             sound_pack: f.sounds.pack.clone(),
             sound_volume: f.sounds.volume.min(100),
             sound_release: f.sounds.release,
+            sound_latency: f.sounds.latency.clamp(1, 200),
             sound_download: match &f.sounds.download {
                 Downloads::One(s) if s.is_empty() => Vec::new(),
                 Downloads::One(s) => vec![s.clone()],

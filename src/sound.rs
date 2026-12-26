@@ -28,9 +28,8 @@ use smithay_client_toolkit::reexports::calloop::channel::Sender as LoopSender;
 const IDLE: Duration = Duration::from_secs(30);
 /// Wait this long before trying the sound server again after it failed
 const RETRY: Duration = Duration::from_secs(10);
-/// Audio queued at the server: the delay from a press to its sound
-const TARGET_MS: u32 = 20;
-const MIN_REQUEST_MS: u32 = 5;
+/// The tag of a playback latency query, to know its reply
+const LATENCY_TAG: u32 = 100;
 /// Clips sounding at once; the oldest stops first
 const MAX_VOICES: usize = 24;
 
@@ -51,6 +50,8 @@ enum Cmd {
     Request(u32, u32),
     /// That stream's connection ended
     Gone(u32),
+    /// How far behind that stream plays, in µs: the sound card's delay and what is queued
+    Latency(u32, u64, u64),
     Quit,
 }
 
@@ -67,7 +68,7 @@ pub fn key(code: u16, down: bool) {
 
 /// Loads the pack in `dir` and starts playing it (stopping any other). The result comes back as
 /// a [`Msg`].
-pub fn start(dir: PathBuf, volume: u32, release: bool, out: LoopSender<Msg>) {
+pub fn start(dir: PathBuf, volume: u32, release: bool, latency: u32, out: LoopSender<Msg>) {
     stop();
     let (tx, rx) = mpsc::channel();
     let me = tx.clone();
@@ -86,7 +87,7 @@ pub fn start(dir: PathBuf, volume: u32, release: bool, out: LoopSender<Msg>) {
             }
         };
         let _ = out.send(Msg::Loaded(pack.name.clone(), pack.bytes()));
-        run(pack, volume, release, rx, me);
+        run(pack, volume, release, latency, rx, me);
         trim();
     });
 }
@@ -592,6 +593,15 @@ impl Mixer {
 struct Stream {
     sock: UnixStream,
     channel: u32,
+    version: u16,
+}
+
+impl Stream {
+    /// Asks how far behind the stream plays; the answer comes as [`Cmd::Latency`]
+    fn ask_latency(&mut self) {
+        let q = protocol::Command::GetPlaybackLatency(protocol::LatencyParams { channel: self.channel, now: std::time::SystemTime::now() });
+        let _ = protocol::write_command_message(&mut self.sock, LATENCY_TAG, &q, self.version);
+    }
 }
 
 impl Drop for Stream {
@@ -604,9 +614,10 @@ fn io(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// Connects, opens a mono stream at `rate`, and starts a thread passing the server's requests
-/// on as [`Cmd::Request`]. Returns the stream and the bytes to send at once.
-fn open(rate: u32, generation: u32, tx: Sender<Cmd>) -> Result<(Stream, u32), String> {
+/// Connects, opens a mono stream at `rate` keeping `target_ms` of audio queued at the server (the
+/// delay from a key to its sound, on top of the sound card's), and starts a thread passing the
+/// server's requests on as [`Cmd::Request`]. Returns the stream and the bytes to send at once.
+fn open(rate: u32, target_ms: u32, generation: u32, tx: Sender<Cmd>) -> Result<(Stream, u32), String> {
     let path = pulseaudio::socket_path_from_env().ok_or("no PulseAudio socket")?;
     let sock = UnixStream::connect(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut w = sock.try_clone().map_err(io)?;
@@ -623,7 +634,7 @@ fn open(rate: u32, generation: u32, tx: Sender<Cmd>) -> Result<(Stream, u32), St
     protocol::write_command_message(&mut w, 1, &protocol::Command::SetClientName(props), version).map_err(io)?;
     protocol::read_reply_message::<protocol::SetClientNameReply>(&mut r, version).map_err(io)?;
 
-    let bytes = |ms: u32| rate * 2 * ms / 1000;
+    let bytes = |ms: u32| (rate * 2 * ms / 1000).max(2) & !1;
     let mut props = protocol::Props::new();
     props.set(protocol::Prop::MediaName, CString::new("Switch sounds").unwrap());
     props.set(protocol::Prop::MediaRole, CString::new("event").unwrap());
@@ -632,8 +643,8 @@ fn open(rate: u32, generation: u32, tx: Sender<Cmd>) -> Result<(Stream, u32), St
         channel_map: protocol::ChannelMap::mono(),
         sink_name: Some(protocol::DEFAULT_SINK.to_owned()),
         buffer_attr: protocol::stream::BufferAttr {
-            target_length: bytes(TARGET_MS),
-            minimum_request_length: bytes(MIN_REQUEST_MS),
+            target_length: bytes(target_ms),
+            minimum_request_length: bytes((target_ms / 4).clamp(1, 5)),
             ..Default::default()
         },
         flags: protocol::stream::StreamFlags { adjust_latency: true, ..Default::default() },
@@ -655,6 +666,11 @@ fn open(rate: u32, generation: u32, tx: Sender<Cmd>) -> Result<(Stream, u32), St
                             return;
                         }
                     }
+                    Ok((LATENCY_TAG, protocol::Command::Reply)) => {
+                        let Ok(l) = protocol::TagStructReader::new(&mut r, version).read::<protocol::PlaybackLatency>() else { continue };
+                        let queued = (l.write_offset - l.read_offset).max(0) as u64 * 1_000_000 / (rate as u64 * 2);
+                        let _ = tx.send(Cmd::Latency(generation, l.sink_usec, queued));
+                    }
                     Ok((_, protocol::Command::Error(e))) => {
                         eprintln!("bongobar: sound server: {e:?}");
                     }
@@ -667,7 +683,7 @@ fn open(rate: u32, generation: u32, tx: Sender<Cmd>) -> Result<(Stream, u32), St
             }
         })
         .map_err(io)?;
-    Ok((Stream { sock: w, channel }, info.requested_bytes))
+    Ok((Stream { sock: w, channel, version }, info.requested_bytes))
 }
 
 fn send(s: &mut Stream, mixer: &mut Mixer, pack: &Pack, bytes: u32, buf: &mut Vec<i16>) -> bool {
@@ -677,12 +693,13 @@ fn send(s: &mut Stream, mixer: &mut Mixer, pack: &Pack, bytes: u32, buf: &mut Ve
     protocol::write_memblock(&mut s.sock, s.channel, &raw, 0).is_ok() && s.sock.flush().is_ok()
 }
 
-fn run(pack: Pack, volume: u32, release: bool, rx: Receiver<Cmd>, tx: Sender<Cmd>) {
+fn run(pack: Pack, volume: u32, release: bool, latency: u32, rx: Receiver<Cmd>, tx: Sender<Cmd>) {
     let mut mixer = Mixer::new(volume);
     let mut stream: Option<Stream> = None;
     let mut generation = 0u32;
     let mut failed_at: Option<Instant> = None;
     let mut buf = Vec::new();
+    let mut requests = 0u32;
     loop {
         let cmd = if stream.is_some() { rx.recv_timeout(IDLE) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) };
         match cmd {
@@ -695,7 +712,8 @@ fn run(pack: Pack, volume: u32, release: bool, rx: Receiver<Cmd>, tx: Sender<Cmd
                 // a release alone doesn't wake the sound server
                 if down && stream.is_none() && failed_at.is_none_or(|t| t.elapsed() > RETRY) {
                     generation = generation.wrapping_add(1);
-                    match open(pack.rate, generation, tx.clone()) {
+                    requests = 0;
+                    match open(pack.rate, latency, generation, tx.clone()) {
                         Ok((mut s, first)) => {
                             failed_at = None;
                             if send(&mut s, &mut mixer, &pack, first, &mut buf) {
@@ -712,12 +730,27 @@ fn run(pack: Pack, volume: u32, release: bool, rx: Receiver<Cmd>, tx: Sender<Cmd
                 }
             }
             Ok(Cmd::Request(g, bytes)) if g == generation => {
-                if let Some(s) = stream.as_mut()
-                    && !send(s, &mut mixer, &pack, bytes, &mut buf)
-                {
-                    stream = None;
+                if let Some(s) = stream.as_mut() {
+                    if !send(s, &mut mixer, &pack, bytes, &mut buf) {
+                        stream = None;
+                    } else {
+                        // once it has settled, see what the delay came to (logged, once a stream)
+                        requests += 1;
+                        if requests == 200 {
+                            s.ask_latency();
+                        }
+                    }
                 }
             }
+            Ok(Cmd::Latency(g, sink, queued)) if g == generation => {
+                eprintln!(
+                    "bongobar: switch sounds: {:.1} ms from key to speaker ({:.1} ms queued, {:.1} ms in the sound card)",
+                    (sink + queued) as f64 / 1000.0,
+                    queued as f64 / 1000.0,
+                    sink as f64 / 1000.0
+                );
+            }
+            Ok(Cmd::Latency(..)) => {}
             Ok(Cmd::Gone(g)) if g == generation => stream = None,
             Ok(Cmd::Request(..) | Cmd::Gone(_)) => {}
             Ok(Cmd::Volume(v)) => mixer.volume = v.min(100) as i32,
@@ -916,6 +949,51 @@ mod tests {
         assert_eq!(evdev_for(' '), Some(57));
     }
 
+    /// Opens real streams on the sound server, feeds them silence, and prints the delay from a
+    /// key to the speaker for a few latency settings:
+    /// `cargo test --release live_latency -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn live_latency() {
+        let rate = 48000;
+        let pack = Pack { name: String::new(), rate, clips: vec![vec![0; 10]], press: HashMap::new(), release: HashMap::new(), common: vec![0] };
+        for target in [50, 20, 10, 5, 2] {
+            let (tx, rx) = mpsc::channel();
+            let (mut s, first) = open(rate, target, 1, tx).expect("open a stream");
+            let (mut m, mut buf) = (Mixer::new(0), Vec::new());
+            assert!(send(&mut s, &mut m, &pack, first, &mut buf));
+            let t = Instant::now();
+            let (mut requests, mut asked, mut got) = (0, false, Vec::new());
+            while t.elapsed() < Duration::from_millis(1500) {
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Cmd::Request(1, b)) => {
+                        requests += 1;
+                        assert!(send(&mut s, &mut m, &pack, b, &mut buf));
+                    }
+                    Ok(Cmd::Latency(1, sink, queued)) => {
+                        got.push((sink + queued, queued, sink));
+                        asked = false;
+                    }
+                    _ => {}
+                }
+                // ask now and then, once settled
+                if t.elapsed() > Duration::from_millis(500) && !asked {
+                    s.ask_latency();
+                    asked = true;
+                }
+            }
+            got.sort();
+            let (total, queued, sink) = got.get(got.len() / 2).copied().unwrap_or_default();
+            eprintln!(
+                "latency {target:>2} ms: key to speaker {:5.1} ms ({:4.1} queued + {:4.1} sound card), {:4} requests/s",
+                total as f64 / 1000.0,
+                queued as f64 / 1000.0,
+                sink as f64 / 1000.0,
+                requests as f64 / 1.5
+            );
+        }
+    }
+
     /// Opens a real stream on the sound server and feeds it silence for half a second:
     /// `cargo test --release live_stream -- --ignored --nocapture`
     #[test]
@@ -923,7 +1001,7 @@ mod tests {
     fn live_stream_sends_silence() {
         let (tx, rx) = mpsc::channel();
         let rate = 48000;
-        let (mut s, first) = open(rate, 1, tx).expect("open a stream");
+        let (mut s, first) = open(rate, 20, 1, tx).expect("open a stream");
         let pack = Pack { name: String::new(), rate, clips: vec![vec![0; 10]], press: HashMap::new(), release: HashMap::new(), common: vec![0] };
         let mut m = Mixer::new(0);
         let mut buf = Vec::new();

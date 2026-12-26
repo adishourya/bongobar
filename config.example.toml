@@ -136,6 +136,8 @@ sleep_fps = 30          # frames a second while it sleeps (breathing is slow); 0
 pack = ""               # the pack's folder name; empty = the first one there (the menu overrides it)
 volume = 60             # 0 to 100
 release = true          # key-up sounds too, where the pack has them
+latency = 20            # ms of sound queued ahead of the speaker: lower is a quicker click, too
+                        # low crackles. The sound card adds its own on top (logged per stream)
 # Packs to download when missing: "all" (Mechvibes' 11 keyboard packs, ~18 MB), some of them by
 # name (cherrymx-black-abs, cherrymx-black-pbt, cherrymx-blue-abs, cherrymx-blue-pbt,
 # cherrymx-brown-abs, cherrymx-brown-pbt, cherrymx-red-abs, eg-crystal-purple, eg-oreo,
