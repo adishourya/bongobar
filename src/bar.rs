@@ -188,11 +188,10 @@ fn sections(t: &Theme, _: &Model) -> [(Vec<Module>, Side); 3] {
     [(t.left.clone(), Side::Left), (t.centre.clone(), Side::Centre), (t.right.clone(), Side::Right)]
 }
 
-/// Draws the bar, `w` wide; `under` draws on it before the items
-pub fn draw(c: &mut Ctx, w: f32, m: &Model, hover: Option<Hit>, under: impl FnOnce(&mut Ctx)) -> Hits {
+/// Draws the bar, `w` wide
+pub fn draw(c: &mut Ctx, w: f32, m: &Model, hover: Option<Hit>) -> Hits {
     let t = c.theme;
     draw::clear(c.pm, t.bg);
-    under(c);
     let mut hits = Hits::default();
 
     // Measure each section, then place and draw it
@@ -784,7 +783,7 @@ mod tests {
         let ws = crate::hypr::Workspaces { active: 2, homes, ..Default::default() };
         let m = Model { ws, app: Some("Files".into()), ..Default::default() };
         let mut c = Ctx { pm: &mut pm, text: &mut text, s: 1.0, theme: &theme, art: &mut art, dry: false };
-        let hits = draw(&mut c, 1600.0, &m, None, |_| {});
+        let hits = draw(&mut c, 1600.0, &m, None);
         let (s0, s1) = hits.span(Hit::Workspaces).unwrap();
         assert_eq!(s0, theme.padding + theme.window_w);
         let mid = |a, b| (hits.span(Hit::Workspace(a)).unwrap().0 + hits.span(Hit::Workspace(b)).unwrap().1) / 2.0;

@@ -624,8 +624,8 @@ impl Theme {
             clock: or(f.clock.colour, k.text),
 
             window_w: f.window.width.clamp(20.0, 1000.0),
-            window_size: f.window.size.unwrap_or(f.bar.text_size).clamp(6.0, 64.0),
-            window: or(f.window.colour, k.text_dim),
+            window_size: f.window.size.unwrap_or(f.clock.size).clamp(6.0, 96.0),
+            window: or(f.window.colour, f.clock.colour.unwrap_or(k.text)),
 
             ws: ws_theme,
             icon_font: ws.label_font.clone(),

@@ -175,16 +175,18 @@ struct BarSurf {
 }
 
 impl BarSurf {
-    /// The workspaces on its frame need drawing again: they run over the bar too
+    /// The workspaces on its frame need drawing again
     fn rail_dirty(&mut self) {
         self.frames.iter_mut().for_each(|f| f.dirty = true);
-        self.dirty = true;
     }
+}
 
-    /// The screen's frame, once its surfaces have their sizes
-    fn geo(&self, t: &theme::Theme) -> Option<rail::Geo> {
-        let side = self.frames.iter().find(|f| f.edge == theme::Edge::Left && f.panel.configured)?;
-        (rail::shown(t) && self.panel.configured).then(|| rail::Geo::new(t, self.panel.w as f32, (side.panel.h + t.height) as f32))
+/// The side of the workspaces an edge of the frame carries, with them on the frame
+fn rail_side(t: &theme::Theme, edge: theme::Edge) -> Option<rail::Side> {
+    match edge {
+        theme::Edge::Left if rail::shown(t) => Some(rail::Side::Left),
+        theme::Edge::Right if rail::shown(t) => Some(rail::Side::Right),
+        _ => None,
     }
 }
 
@@ -1425,16 +1427,9 @@ impl App {
             }
             let s = b.panel.scale();
             let len = b.panel.w as f32;
-            let geo = b.geo(&self.theme);
-            let side_h = b.frames.first().map_or(0.0, |f| f.panel.h as f32);
             let pm = b.panel.canvas();
             let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
-            let y = if self.theme.bottom() { side_h } else { 0.0 };
-            b.hits = bar::draw(&mut ctx, len, &self.model, b.hover, |c| {
-                if let Some(g) = geo {
-                    rail::draw(c, &self.model, b.rail_hover, &g, (0.0, y));
-                }
-            });
+            b.hits = bar::draw(&mut ctx, len, &self.model, b.hover);
             b.under.clear();
             if let Some(pose) = b.tabby {
                 for (x, y, w) in std::mem::take(&mut self.art.docked_at) {
@@ -1589,12 +1584,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
     };
     let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
     let screen_h = 1200.0_f32;
-    let geo = rail::shown(&theme).then(|| rail::Geo::new(&theme, w, screen_h));
-    let hits = bar::draw(&mut ctx, w, &model, hover, |c| {
-        if let Some(g) = &geo {
-            rail::draw(c, &model, hover, g, (0.0, if theme.bottom() { screen_h - h } else { 0.0 }));
-        }
-    });
+    let hits = bar::draw(&mut ctx, w, &model, hover);
     pm.save_png(path).expect("png");
     // The whole screen: the bar, the frame with the workspaces, and the program's menu
     {
@@ -1614,9 +1604,9 @@ fn snapshot(path: &str, hover: Option<&str>) {
                 let (fw, fh) = if corners { (across, side_h) } else { (w - 2.0 * band, across) };
                 let mut f = new(fw, fh);
                 frame::draw(&mut f, theme.edge, edge, corners, (fw, fh), band, theme.frame_radius, theme.bg);
-                if let Some(g) = &geo {
+                if let Some(side) = rail_side(&theme, edge) {
                     let mut ctx = bar::Ctx { pm: &mut f, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
-                    rail::draw(&mut ctx, &model, hover, g, g.origin(edge, fw, fh));
+                    rail::draw(&mut ctx, &model, hover, side, (fw, fh));
                 }
                 let (x, y) = match edge {
                     Edge::Left => (0.0, top),
@@ -2048,8 +2038,7 @@ impl LayerShellHandler for App {
             if let Some(f) = b.frames.iter_mut().find(|f| &f.panel.layer == layer) {
                 (f.panel.w, f.panel.h) = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
                 f.panel.configured = true;
-                // the workspaces' line needs every part's size
-                b.rail_dirty();
+                f.dirty = true;
                 return;
             }
         }
@@ -2427,7 +2416,6 @@ impl App {
         let focused = self.model.ws.active;
         let t = &self.theme;
         for b in &mut self.bars {
-            let geo = b.geo(t);
             for f in b.frames.iter_mut().filter(|f| f.dirty && f.panel.configured) {
                 f.dirty = false;
                 let (w, h) = (f.panel.w as f32, f.panel.h as f32);
@@ -2435,28 +2423,21 @@ impl App {
                 frame::draw(f.panel.canvas(), t.edge, f.edge, f.corners, (w, h), band, t.frame_radius, t.bg);
                 // clicks go through to whatever is under it, but for a side with workspaces
                 let mut input = (0, 0, 0, 0);
-                if let Some(g) = geo {
+                if let Some(side) = rail_side(t, f.edge) {
                     self.model.ws.active = b.ws_active;
                     self.model.ws_slots = (1..=last).filter_map(|id| b.ws_anim.slot(id, now)).collect();
                     if self.model.ws_slots.len() != last as usize {
                         self.model.ws_slots.clear(); // drawn still from the theme
                     }
                     let s = f.panel.scale();
-                    let origin = g.origin(f.edge, w, h);
                     let mut ctx = bar::Ctx { pm: f.panel.canvas(), text: &mut self.text, s, theme: t, art: &mut self.art, dry: false };
-                    rail::draw(&mut ctx, &self.model, b.rail_hover, &g, origin);
-                    let side = match f.edge {
-                        theme::Edge::Left => Some((rail::Side::Left, 0.0)),
-                        theme::Edge::Right => Some((rail::Side::Right, w - band)),
-                        _ => None,
-                    };
-                    if let Some((side, x)) = side {
-                        let hits = rail::hits(t, &self.model, &g, side, origin.1, h);
-                        if !hits.items.is_empty() {
-                            input = (x as i32, 0, band as i32, h as i32);
-                        }
-                        b.rail_hits[side as usize] = hits;
+                    rail::draw(&mut ctx, &self.model, b.rail_hover, side, (w, h));
+                    let hits = rail::hits(t, &self.model, side, h);
+                    if !hits.items.is_empty() {
+                        let x = if side == rail::Side::Left { 0.0 } else { w - band };
+                        input = (x as i32, 0, band as i32, h as i32);
                     }
+                    b.rail_hits[side as usize] = hits;
                     self.model.ws.active = focused;
                 }
                 f.panel.set_input(&self.g, input);

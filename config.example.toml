@@ -48,8 +48,8 @@ date_on_hover = true
 
 [window]
 width = 200             # room kept for the name, so what's beside it stays put; longer names are cut
-# size = 13             # default: bar.text_size
-# colour = "#ababab"    # default: colours.text_dim
+# size = 14             # default: clock.size
+# colour = "#e5e5e5"    # default: the clock's
 
 [workspaces]
 shown = 10              # always shown; higher ones appear while in use

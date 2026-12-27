@@ -45,7 +45,7 @@ over it.
   screen edges, rounded on the inside, so the bar and the frame ring the screen. Windows stay
   within it; clicks pass through it. The workspaces move to its sides
   (`workspaces.on_frame`): the first display's down the left, an external one's down the right, a
-  line that bends round the corners into the bar. Click and scroll there as in the bar.
+  line from the bar to the far edge. Click and scroll there as in the bar.
 - **Notifications:** an `org.freedesktop.Notifications` server.
   - Toasts appear in the top corner on the notifications' side (`notifications.position`), and
     the centre runs the height of that side. Both sit flush against the bar and the screen edge,
