@@ -1,0 +1,28 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+GenericName=Desktop settings
+Comment=Wi-Fi, sound, wallpapers and the bar
+Exec=dials
+Icon=dials
+Terminal=false
+Categories=Settings;
+Keywords=dials;wifi;network;eduroam;sound;audio;volume;speaker;microphone;wallpaper;display;bongobar;bar;caffeine;
+StartupWMClass=dials
+Actions=network;sound;wallpaper;bongobar;
+
+[Desktop Action network]
+Name=Network
+Exec=dials network
+
+[Desktop Action sound]
+Name=Sound
+Exec=dials sound
+
+[Desktop Action wallpaper]
+Name=Wallpaper
+Exec=dials wallpaper
+
+[Desktop Action bongobar]
+Name=Bongobar
+Exec=dials bongobar

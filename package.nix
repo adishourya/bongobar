@@ -1,11 +1,13 @@
 # Nix package; ~/root_nix_files takes this repo as a flake input (flake = false) and runs it as a
-# systemd user service with home-manager. Pure Rust: no system libraries to link.
+# systemd user service with home-manager. Pure Rust: no system libraries to link. The settings
+# window is a package of its own: settings/package.nix.
 { lib, rustPlatform, makeWrapper, fontconfig, networkmanager, curl, unzip }:
 
 rustPlatform.buildRustPackage {
   pname = "bongobar";
   version = "0.1.0";
-  src = lib.cleanSource ./.;
+  # settings/ is a program and a package of its own
+  src = lib.cleanSourceWith { src = lib.cleanSource ./.; filter = path: _: path != toString ./settings && baseNameOf path != "target"; };
   cargoLock.lockFile = ./Cargo.lock;
 
   nativeBuildInputs = [ makeWrapper ];

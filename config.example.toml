@@ -132,8 +132,8 @@ show_percent = true
 # low      = "#d78890"      # default: colours.urgent
 
 [click]
-# The commands clicking the Wi-Fi icon and the settings icon run; "" for none. dials is my settings
-# app: any other works (nm-connection-editor, cosmic-settings wireless, ...).
+# The commands clicking the Wi-Fi icon and the settings icon run; "" for none. dials is
+# bongobar's own settings window (settings/); any other works (nm-connection-editor, cosmic-settings wireless, ...).
 wifi = "dials network"
 settings = "dials toggle"
 

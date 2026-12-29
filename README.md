@@ -45,8 +45,11 @@ over it.
   it works (not while it waits for you); the screen still locks and goes off then. Hover the cup
   for the process ids that keep it on, right-click it for the list and to turn the automatic part
   off. It holds logind's `sleep` and `handle-lid-switch` locks (`systemd-inhibit --list` shows them).
-- **Settings** (`settings` in `[layout]`, off by default): opens a settings app, and so does
-  clicking the Wi-Fi icon. `[click]` says which commands they run.
+- **Settings** (`settings` in `[layout]`, off by default): opens the settings window, and clicking
+  the Wi-Fi icon opens it at Wi-Fi. It does Wi-Fi (university networks too), sound, a wallpaper per
+  display, and bongobar's own settings: what's on the bar and where, its look, caffeine, the tabby.
+  It's a program of its own, `dials`, in [`settings/`](settings/README.md), as it draws with GPUI
+  on the GPU; the bar works without it. `[click]` says which commands the two icons run.
 - **Layout:** the bar runs along the top or bottom edge (`bar.position`). Any item can go left,
   centre or right, in any order, or be left out.
 - **Frame** (`bar.frame`, off by default): a band in the bar's colour along the other three
@@ -101,6 +104,7 @@ over it.
 
 ```
 bongobar                     run it (one at a time)
+bongobar settings [network|sound|wallpaper|bongobar]
 bongobar ipc panel [open|close]
 bongobar ipc dnd | clear
 bongobar ipc sound [on|off|toggle|packs|pack <folder>]
@@ -115,7 +119,8 @@ bongobar --snapshot out.png [clock|wifi|battery|notifs|cat|displays|glass|<works
 Settings live in `~/.config/bongobar/config.toml` and apply the moment you save it;
 `bongobar --default-config` prints every key with its default (also `config.example.toml`).
 Build with
-`nix-shell --run 'cargo build --release'`. Nix: `package.nix`.
+`nix-shell --run 'cargo build --release'`. Nix: `package.nix`, and `settings/package.nix`
+for the settings window.
 
 ## Licence and art
 

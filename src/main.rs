@@ -1799,6 +1799,13 @@ fn main() {
             snapshot(args.get(2).map_or("bar.png", String::as_str), args.get(3).map(String::as_str));
             return;
         }
+        // the settings window, a program of its own (settings/)
+        Some("settings") => {
+            use std::os::unix::process::CommandExt;
+            let e = std::process::Command::new("dials").args(&args[2..]).exec();
+            eprintln!("bongobar: dials: {e} (it's in settings/, see its README.md)");
+            std::process::exit(1);
+        }
         Some("ipc") => std::process::exit(ipc::client(&args[2..])),
         // every in-between the tabby morphs, for checking by eye (not in --help)
         Some("--tabby-sheet") => {
@@ -1829,7 +1836,7 @@ fn main() {
             return;
         }
         Some("-h" | "--help") => {
-            println!("bongobar            run the bar\nbongobar ipc <cmd>  {}\nbongobar --default-config   print the documented default config\n\nSettings: {}", ipc::HELP, theme::config_path().display());
+            println!("bongobar            run the bar\nbongobar settings [network|sound|wallpaper|bongobar]\n                    open the settings window\nbongobar ipc <cmd>  {}\nbongobar --default-config   print the documented default config\n\nSettings: {}", ipc::HELP, theme::config_path().display());
             return;
         }
         _ => {}

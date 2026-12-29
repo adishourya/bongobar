@@ -867,7 +867,12 @@ pub fn rewatch(fd: &std::os::fd::OwnedFd) {
     if let Some(parent) = dir.parent() {
         add(parent, libc::IN_CREATE | libc::IN_MOVED_TO);
     }
-    add(&dir, libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM);
+    let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM;
+    add(&dir, mask);
+    // where the file really is, when it's a link into a dotfiles repository
+    if let Some(real) = std::fs::canonicalize(config_path()).ok().as_deref().and_then(std::path::Path::parent) {
+        add(real, mask);
+    }
 }
 
 /// Reads and discards every pending event.
