@@ -43,6 +43,7 @@ pub struct Model {
     /// The laptop keyboard switch: None while no external keyboard is connected (hidden), else
     /// whether the laptop keyboard is off
     pub laptop_kb: Option<bool>,
+    pub caffeine: crate::caffeine::Status,
 }
 
 impl Model {
@@ -72,6 +73,8 @@ pub enum Hit {
     Notifs,
     /// The laptop keyboard switch
     LaptopKb,
+    Caffeine,
+    Settings,
     /// The focused program's name: opens its menu
     Window,
 }
@@ -232,6 +235,8 @@ pub fn draw(c: &mut Ctx, w: f32, m: &Model, hover: Option<Hit>) -> Hits {
             Some(Hit::Cat) => Module::Critters,
             Some(Hit::Notifs) => Module::Notifications,
             Some(Hit::LaptopKb) => Module::LaptopKeyboard,
+            Some(Hit::Caffeine) => Module::Caffeine,
+            Some(Hit::Settings) => Module::Settings,
             _ => return hits,
         };
         if let Some(&(_, side, x0, x1)) = placed.iter().find(|p| p.0 == module) {
@@ -267,6 +272,8 @@ fn item(c: &mut Ctx, md: Module, m: &Model, hover: Option<Hit>, x: f32, hits: &m
         Module::Battery => battery_item(c, m, hover, x, hits),
         Module::Notifications => notifications(c, m, hover, x, hits),
         Module::LaptopKeyboard => laptop_kb_item(c, m, hover, x, hits),
+        Module::Caffeine => caffeine_item(c, m, hover, x, hits),
+        Module::Settings => settings_item(c, hover, x, hits),
         Module::Window => window(c, m, hover, x, hits),
     }
 }
@@ -305,6 +312,8 @@ pub fn detail(t: &Theme, m: &Model, hover: Option<Hit>) -> Option<String> {
         Some(Hit::LaptopKb) => m.laptop_kb.map(|off| {
             if off { "Laptop keyboard off · click to turn it on" } else { "Laptop keyboard on · click to turn it off" }.to_string()
         }),
+        Some(Hit::Caffeine) => Some(m.caffeine.detail()),
+        Some(Hit::Settings) => Some("Settings".into()),
         Some(Hit::Notifs) => Some(match (m.dnd, m.notif_count) {
             (true, _) => "Do not disturb".to_string(),
             (false, 0) => "No notifications".to_string(),
@@ -437,6 +446,47 @@ fn laptop_kb_icon(c: &mut Ctx, cx: f32, cy: f32, off: bool) {
             pb.line_to((cx + 10.0) * s, (cy + 9.0) * s);
         });
     }
+}
+
+/// A cup of coffee: faint while the laptop may sleep; lit and steaming while it's kept awake
+fn caffeine_item(c: &mut Ctx, m: &Model, hover: Option<Hit>, x: f32, hits: &mut Hits) -> f32 {
+    let t = c.theme;
+    let bw = 32.0;
+    hover_pill(c, hover == Some(Hit::Caffeine), x, bw);
+    let on = m.caffeine.on();
+    let col = if m.caffeine.error.is_some() { t.urgent } else if on { t.accent } else { t.fg_faint };
+    let (cx, cy) = (x + bw / 2.0 - 1.5, t.height as f32 / 2.0);
+    // the handle, then the cup over its ends
+    c.arc(cx + 5.5, cy + 2.0, 3.0, -1.7, 1.7, 1.6, col);
+    c.rounded_corners(cx - 6.5, cy - 2.5, 12.0, 9.5, 4.0, [false, false, true, true], col);
+    if on {
+        for dx in [-3.5, 0.0, 3.5] {
+            let sx = cx - 0.5 + dx;
+            c.stroke(1.4, col, |pb, s| {
+                pb.move_to(sx * s, (cy - 4.5) * s);
+                pb.cubic_to((sx - 1.8) * s, (cy - 6.0) * s, (sx + 1.8) * s, (cy - 7.5) * s, sx * s, (cy - 9.0) * s);
+            });
+        }
+    }
+    hits.items.push((Hit::Caffeine, x, x + bw));
+    bw
+}
+
+/// Three sliders, each with its knob somewhere else
+fn settings_item(c: &mut Ctx, hover: Option<Hit>, x: f32, hits: &mut Hits) -> f32 {
+    let t = c.theme;
+    let bw = 32.0;
+    let on = hover == Some(Hit::Settings);
+    hover_pill(c, on, x, bw);
+    let (cx, cy) = (x + bw / 2.0, t.height as f32 / 2.0);
+    for (dy, knob) in [(-5.0, 3.0), (0.0, -3.5), (5.0, 1.0)] {
+        c.rounded(cx - 8.0, cy + dy - 0.8, 16.0, 1.6, 0.8, t.fg);
+        // a gap around the knob, in what's behind it
+        c.circle(cx + knob, cy + dy, 3.4, if on { t.pill } else { t.bg });
+        c.circle(cx + knob, cy + dy, 2.2, t.fg);
+    }
+    hits.items.push((Hit::Settings, x, x + bw));
+    bw
 }
 
 /// A docked tabby's width (logical): as set, but within the bar's thickness

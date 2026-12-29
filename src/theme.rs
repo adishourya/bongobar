@@ -64,6 +64,8 @@ struct File {
     window: WindowFile,
     workspaces: WsFile,
     battery: BatteryFile,
+    caffeine: CaffeineFile,
+    click: ClickFile,
     critters: CrittersFile,
     sounds: SoundsFile,
     notifications: NotifsFile,
@@ -152,6 +154,10 @@ pub enum Module {
     Notifications,
     /// The laptop keyboard switch (laptopkb.rs)
     LaptopKeyboard,
+    /// Keeps the laptop awake (caffeine.rs)
+    Caffeine,
+    /// Opens the settings
+    Settings,
     /// The focused window's program name
     Window,
 }
@@ -166,8 +172,10 @@ impl Module {
             "battery" => Module::Battery,
             "notifications" | "bell" => Module::Notifications,
             "laptop_keyboard" | "laptop-keyboard" => Module::LaptopKeyboard,
+            "caffeine" => Module::Caffeine,
+            "settings" => Module::Settings,
             "window" => Module::Window,
-            _ => return Err(format!("unknown bar item \"{s}\" (workspaces, window, clock, critters, wifi, battery, notifications, laptop_keyboard)")),
+            _ => return Err(format!("unknown bar item \"{s}\" (workspaces, window, clock, critters, wifi, battery, notifications, laptop_keyboard, caffeine, settings)")),
         })
     }
 }
@@ -386,6 +394,33 @@ impl Default for CrittersFile {
     }
 }
 
+/// The commands clicking an item runs (sh); empty: none
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ClickFile {
+    wifi: String,
+    settings: String,
+}
+
+impl Default for ClickFile {
+    fn default() -> Self {
+        ClickFile { wifi: "dials network".into(), settings: "dials toggle".into() }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CaffeineFile {
+    /// Programs that turn it on while they run; Claude Code while it works
+    programs: Vec<String>,
+}
+
+impl Default for CaffeineFile {
+    fn default() -> Self {
+        CaffeineFile { programs: ["claude", "cargo", "nixos-rebuild", "nix-build", "rsync"].map(String::from).to_vec() }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct SoundsFile {
@@ -490,6 +525,11 @@ pub struct Theme {
     pub smooth: bool,
     pub max_fps: u32,
     pub sleep_fps: u32,
+    /// What clicking the Wi-Fi and the settings icon runs
+    pub click_wifi: String,
+    pub click_settings: String,
+    /// The programs that turn caffeine on
+    pub caffeine: Vec<String>,
     pub sound_pack: String,
     pub sound_volume: u32,
     pub sound_release: bool,
@@ -652,6 +692,9 @@ impl Theme {
             smooth: f.critters.smooth,
             max_fps: f.critters.max_fps.min(1000),
             sleep_fps: f.critters.sleep_fps.min(1000),
+            click_wifi: f.click.wifi.clone(),
+            click_settings: f.click.settings.clone(),
+            caffeine: f.caffeine.programs.clone(),
             sound_pack: f.sounds.pack.clone(),
             sound_volume: f.sounds.volume.min(100),
             sound_release: f.sounds.release,

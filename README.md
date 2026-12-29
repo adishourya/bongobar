@@ -39,6 +39,14 @@ over it.
   external one on top; it comes back on by itself when the last external keyboard goes, or if
   bongobar exits. It grabs the laptop keyboard's `/dev/input` devices, so it works under any
   compositor. `bongobar ipc laptop-keyboard [on|off|toggle]`.
+- **Caffeine** (`caffeine` in `[layout]`, off by default): a cup that keeps the laptop from going
+  to sleep, with the lid closed too. Click it to stay awake; the screen then stays on as well. The
+  programs in `[caffeine] programs` turn it on by themselves while they run, and Claude Code while
+  it works (not while it waits for you); the screen still locks and goes off then. Hover the cup
+  for the process ids that keep it on, right-click it for the list and to turn the automatic part
+  off. It holds logind's `sleep` and `handle-lid-switch` locks (`systemd-inhibit --list` shows them).
+- **Settings** (`settings` in `[layout]`, off by default): opens a settings app, and so does
+  clicking the Wi-Fi icon. `[click]` says which commands they run.
 - **Layout:** the bar runs along the top or bottom edge (`bar.position`). Any item can go left,
   centre or right, in any order, or be left out.
 - **Frame** (`bar.frame`, off by default): a band in the bar's colour along the other three
@@ -97,6 +105,7 @@ bongobar ipc panel [open|close]
 bongobar ipc dnd | clear
 bongobar ipc sound [on|off|toggle|packs|pack <folder>]
 bongobar ipc critters [dock|float|toggle|list]
+bongobar ipc caffeine [on|off|toggle|status|auto [on|off]]
 bongobar ipc critter add [display]
 bongobar ipc critter move <id> <display>
 bongobar --snapshot out.png [clock|wifi|battery|notifs|cat|displays|glass|<workspace>]

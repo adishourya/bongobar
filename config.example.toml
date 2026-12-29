@@ -26,6 +26,8 @@ glass_opacity = 0.65    # how much of the bar's colour is left: 0 clear, 1 solid
 [layout]
 # What sits where, in order, from: workspaces, clock, critters, wifi, battery, notifications,
 # laptop_keyboard (a switch for the laptop's own keyboard, shown while an external one is connected),
+# caffeine (a cup: keeps the laptop from going to sleep, see [caffeine]),
+# settings (opens the settings, see [click]),
 # window (the focused window's program name; click it for the program's menu; Hyprland only).
 # Leave an item out to hide it.
 left   = ["workspaces"]
@@ -128,6 +130,19 @@ show_percent = true
 # charging = "#e5e5e5"      # default: colours.text
 # plugged  = "#e5e5e5"      # on power but not charging (full); default: colours.text
 # low      = "#d78890"      # default: colours.urgent
+
+[click]
+# The commands clicking the Wi-Fi icon and the settings icon run; "" for none. dials is my settings
+# app: any other works (nm-connection-editor, cosmic-settings wireless, ...).
+wifi = "dials network"
+settings = "dials toggle"
+
+[caffeine]
+# With "caffeine" in [layout]. Click the cup to stay awake, lid closed or not, screen on; these
+# programs turn it on by themselves while they run (the screen still locks and goes off). claude
+# (Claude Code) counts only while it works, not while it waits for you. Hover the cup for the
+# process ids behind it, right-click it for a menu.
+programs = ["claude", "cargo", "nixos-rebuild", "nix-build", "rsync"]
 
 [critters]
 # The tabby at its keyboard: it taps along as you type (left paw, right paw), slams and bangs

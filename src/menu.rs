@@ -22,6 +22,8 @@ pub enum Act {
     Pack(Option<String>),
     /// Run a Lua dispatcher
     Dispatch(String),
+    /// Caffeine: by hand (true), or for programs (false), the other way
+    Caffeine(bool),
     /// A row of workspace numbers, to move the window to one
     Workspaces(Vec<i32>),
 }
@@ -31,11 +33,13 @@ pub struct Item {
     pub label: String,
     /// A line under it
     pub line: bool,
+    /// Marked, as something that is on
+    pub on: bool,
 }
 
 impl Item {
     fn new(label: impl Into<String>, act: Act) -> Self {
-        Item { act, label: label.into(), line: false }
+        Item { act, label: label.into(), line: false, on: false }
     }
 }
 
@@ -87,9 +91,22 @@ pub fn items(packs: Vec<(String, String)>) -> Vec<Item> {
     out
 }
 
+/// Caffeine's: its two switches, then each process keeping the laptop awake
+pub fn caffeine_items(st: &crate::caffeine::Status) -> Vec<Item> {
+    let mut out = vec![
+        Item { on: st.manual, ..Item::new("Stay awake", Act::Caffeine(true)) },
+        Item { on: st.auto, line: true, ..Item::new("Automatic, for programs", Act::Caffeine(false)) },
+    ];
+    out.extend(st.holders.iter().take(12).map(|h| Item::new(format!("{} · {}", h.name, h.pid), Act::None)));
+    if st.holders.is_empty() {
+        out.push(Item::new("No program needs it now", Act::None));
+    }
+    out
+}
+
 /// Where the labels start: past the mark, in a menu that marks an item
 fn text_x(items: &[Item]) -> f32 {
-    if items.iter().any(|i| matches!(i.act, Act::Pack(_))) { TEXT_X } else { 16.0 }
+    if items.iter().any(|i| matches!(i.act, Act::Pack(_) | Act::Caffeine(_))) { TEXT_X } else { 16.0 }
 }
 
 /// The menu's logical size for these items, its text at `px` and scale `s`
@@ -148,7 +165,7 @@ pub fn draw(c: &mut Ctx, w: f32, h: f32, items: &[Item], round: [bool; 4], m: Ma
             if on {
                 c.rounded(4.0, y + 1.0, w - 8.0, ROW - 2.0, 7.0, t.pill_hi);
             }
-            let current = m.current == Some(i);
+            let current = m.current == Some(i) || it.on;
             if current {
                 c.circle(TEXT_X / 2.0 + 1.0, y + ROW / 2.0, 3.5, t.accent);
             }
@@ -196,6 +213,15 @@ mod tests {
         assert_eq!(hit(&it, 40.0, 1.0), None);
         let none = items(Vec::new());
         assert_eq!(hit(&none, 40.0, PAD + ROW * 1.5), None, "the note can't be picked");
+    }
+
+    #[test]
+    fn caffeines_menu() {
+        let mut st = crate::caffeine::Status { auto: true, ..Default::default() };
+        st.holders.push(crate::caffeine::Holder { name: "claude".into(), pid: 1427 });
+        let it = caffeine_items(&st);
+        assert_eq!(it.iter().map(|i| (i.label.as_str(), i.on)).collect::<Vec<_>>(), [("Stay awake", false), ("Automatic, for programs", true), ("claude · 1427", false)]);
+        assert_eq!(hit(&it, 40.0, PAD + ROW * 2.5), None, "a process is only shown");
     }
 
     #[test]

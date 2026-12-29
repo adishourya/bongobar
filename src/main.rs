@@ -6,6 +6,7 @@
 
 mod art;
 mod bar;
+mod caffeine;
 mod clock;
 mod critters;
 mod draw;
@@ -111,6 +112,7 @@ pub struct App {
     hyprland: bool,
     /// The laptop keyboard switch
     laptop_kb: laptopkb::LaptopKb,
+    caffeine_tx: Option<std::sync::mpsc::Sender<caffeine::Cmd>>,
     /// Elsewhere, workspaces over the standard protocol
     ext_ws: Option<extws::ExtWs>,
 
@@ -212,6 +214,7 @@ impl Popup {
 enum MenuFrom {
     /// A floating tabby's speaker, by the tabby's id: the sound packs
     Floater(String),
+    Caffeine,
     /// The program's name in a bar: this window's menu
     App(hypr::Window),
 }
@@ -664,6 +667,25 @@ impl App {
             ["laptop-keyboard"] | ["laptop-keyboard", "toggle"] => return self.set_laptop_kb(None).map_or_else(|e| format!("error: {e}"), |_| "ok".into()),
             ["laptop-keyboard", "on"] => return self.set_laptop_kb(Some(false)).map_or_else(|e| format!("error: {e}"), |_| "ok".into()),
             ["laptop-keyboard", "off"] => return self.set_laptop_kb(Some(true)).map_or_else(|e| format!("error: {e}"), |_| "ok".into()),
+            ["caffeine", "status"] => return self.model.caffeine.report(),
+            ["caffeine", what @ ..] if self.theme.has(theme::Module::Caffeine) => {
+                let on = |w: Option<&&str>| match w.copied() {
+                    None | Some("toggle") => Some(None),
+                    Some("on") => Some(Some(true)),
+                    Some("off") => Some(Some(false)),
+                    Some(_) => None,
+                };
+                let cmd = match what {
+                    ["auto", rest @ ..] if rest.len() <= 1 => on(rest.first()).map(caffeine::Cmd::Auto),
+                    rest if rest.len() <= 1 => on(rest.first()).map(caffeine::Cmd::Manual),
+                    _ => None,
+                };
+                match cmd {
+                    Some(c) => self.caffeine(c),
+                    None => return format!("error: {}", ipc::HELP),
+                }
+            }
+            ["caffeine", ..] => return "error: caffeine isn't in the bar ([layout] in config.toml)".into(),
             ["critters", "list"] => {
                 let lines: Vec<String> = self
                     .critters
@@ -737,6 +759,44 @@ impl App {
         };
         self.sync_laptop_kb();
         r
+    }
+
+    fn caffeine(&self, c: caffeine::Cmd) {
+        if let Some(tx) = &self.caffeine_tx {
+            let _ = tx.send(c);
+        }
+    }
+
+    /// Tells caffeine what the config says of it
+    fn caffeine_config(&self) {
+        self.caffeine(caffeine::Cmd::Config(self.theme.has(theme::Module::Caffeine), self.theme.caffeine.clone()));
+    }
+
+    fn caffeine_news(&mut self, st: caffeine::Status) {
+        if let Some(e) = st.error.clone().filter(|_| st.error != self.model.caffeine.error) {
+            eprintln!("bongobar: caffeine: {e}");
+            self.toast("The laptop may still go to sleep", e, "bongobar-caffeine");
+        }
+        self.model.caffeine = st;
+        self.bars_dirty();
+    }
+
+    /// Caffeine's switches and the processes behind it, under its cup in bar `i`; or away with it
+    fn open_caffeine_menu(&mut self, i: usize) {
+        if self.menu.as_ref().is_some_and(|m| m.from == MenuFrom::Caffeine) {
+            self.menu = None;
+            return;
+        }
+        let b = &self.bars[i];
+        let Some((x0, x1)) = b.hits.span(bar::Hit::Caffeine) else { return };
+        let items = menu::caffeine_items(&self.model.caffeine);
+        let size = menu::size(&mut self.text, b.panel.scale(), self.theme.text_size, &items);
+        let x = caffeine_menu_x(&self.theme, (x0, x1), size.0 as f32, b.panel.w as f32);
+        let (anchor, _) = app_menu_place(&self.theme, x);
+        let round = if self.theme.bottom() { [true, true, false, false] } else { [false, false, true, true] };
+        let h = self.theme.height as i32;
+        let (out, scale) = (b.output.clone(), b.panel.scale120);
+        self.show_menu(MenuFrom::Caffeine, items, size, anchor, (h, 0, h, x as i32), round, Some(&out), scale);
     }
 
     /// Copies what the bar shows of the critters into the model
@@ -877,7 +937,10 @@ impl App {
         }
         self.config_text = Some(text.clone());
         match theme::Theme::parse(&text) {
-            Ok(t) => self.apply_theme(t),
+            Ok(t) => {
+                self.apply_theme(t);
+                self.caffeine_config();
+            }
             Err(e) => self.config_error(&e),
         }
     }
@@ -1077,6 +1140,10 @@ impl App {
                     if let Err(e) = self.pick_pack(pack) {
                         self.toast("Switch sounds off", e, "bongobar-sound");
                     }
+                    return;
+                }
+                (menu::Act::Caffeine(manual), _) => {
+                    self.caffeine(if manual { caffeine::Cmd::Manual(None) } else { caffeine::Cmd::Auto(None) });
                     return;
                 }
                 (menu::Act::Dispatch(call), _) => call,
@@ -1463,6 +1530,7 @@ impl App {
         if self.menu.as_ref().is_some_and(|m| m.dirty && m.panel.configured) {
             let (current, workspace) = match self.menu.as_ref().map(|m| (&m.from, &m.items)) {
                 Some((MenuFrom::App(w), _)) => (None, w.workspace()),
+                Some((MenuFrom::Caffeine, _)) => (None, 0),
                 Some((_, items)) => (self.menu_current(items), 0),
                 None => (None, 0),
             };
@@ -1518,6 +1586,25 @@ fn app_menu_place(t: &theme::Theme, x0: f32) -> (Anchor, [bool; 4]) {
 /// centred under it
 fn app_menu_start(t: &theme::Theme, (x0, x1): (f32, f32), w: f32) -> f32 {
     if t.centre.contains(&theme::Module::Window) { (x0 + x1 - w) / 2.0 } else { x0 }
+}
+
+/// Runs an item's command, on its own: it stays when bongobar goes
+fn run(command: &str) {
+    use std::os::unix::process::CommandExt;
+    if command.is_empty() {
+        return;
+    }
+    match std::process::Command::new("sh").args(["-c", command]).stdin(std::process::Stdio::null()).process_group(0).spawn() {
+        // waited for, so it leaves no zombie
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(e) => eprintln!("bongobar: {command}: {e}"),
+    }
+}
+
+/// Where caffeine's menu, `w` wide, starts: centred under its cup, on the screen and off the frame
+fn caffeine_menu_x(t: &theme::Theme, (x0, x1): (f32, f32), w: f32, screen: f32) -> f32 {
+    let edge = if t.frame { t.frame_width as f32 } else { 0.0 } + 4.0;
+    ((x0 + x1 - w) / 2.0).min(screen - edge - w).max(edge).round()
 }
 
 /// Its left edge: under the name, but not over the frame
@@ -1579,6 +1666,11 @@ fn snapshot(path: &str, hover: Option<&str>) {
         wpm: 64,
         ws_slots: Vec::new(),
         laptop_kb: Some(false),
+        caffeine: caffeine::Status {
+            auto: true,
+            holders: if hover == Some("awake") { vec![caffeine::Holder { name: "claude".into(), pid: 1427 }, caffeine::Holder { name: "claude".into(), pid: 1429 }] } else { vec![] },
+            ..Default::default()
+        },
     };
     let mut art = art::Art::new(icon_font(&theme));
     let s = 4.0_f32 / 3.0;
@@ -1590,6 +1682,8 @@ fn snapshot(path: &str, hover: Option<&str>) {
         Some("battery") => Some(bar::Hit::Battery),
         Some("notifs") => Some(bar::Hit::Notifs),
         Some("cat") => Some(bar::Hit::Cat),
+        Some("caffeine" | "awake") => Some(bar::Hit::Caffeine),
+        Some("settings") => Some(bar::Hit::Settings),
         Some("laptopkb") => Some(bar::Hit::LaptopKb),
         Some(ws) => ws.parse().ok().map(bar::Hit::Workspace),
         None => None,
@@ -1798,6 +1892,7 @@ fn main() {
         hypr_buf: Vec::new(),
         hyprland,
         laptop_kb: laptopkb::LaptopKb::default(),
+        caffeine_tx: None,
         ext_ws,
         notifs: notifs::Shared::default(),
         dbus: None,
@@ -1903,6 +1998,18 @@ fn main() {
         Err(_) if app.ext_ws.is_none() => eprintln!("bongobar: the compositor offers no ext-workspace-v1; workspaces will not show"),
         Err(_) => {}
     }
+
+    // Caffeine: its thread looks for the programs at work, and holds the lock
+    let (awake_tx, awake_rx) = channel::channel::<caffeine::Status>();
+    handle
+        .insert_source(awake_rx, |ev, _, app| {
+            if let ChanEvent::Msg(st) = ev {
+                app.caffeine_news(st);
+            }
+        })
+        .expect("caffeine channel");
+    app.caffeine_tx = Some(caffeine::start(awake_tx));
+    app.caffeine_config();
 
     // Switch sounds: the player reports whether its pack loaded
     let (sound_tx, sound_rx) = channel::channel::<sound::Msg>();
@@ -2159,6 +2266,9 @@ impl App {
                 Some(bar::Hit::Cat) => self.critters_click(i),
                 Some(bar::Hit::Window) => self.open_app_menu(i),
                 Some(bar::Hit::Notifs) => self.open_centre(self.centre.is_none()),
+                Some(bar::Hit::Caffeine) => self.caffeine(caffeine::Cmd::Manual(None)),
+                Some(bar::Hit::Wifi) => run(&self.theme.click_wifi),
+                Some(bar::Hit::Settings) => run(&self.theme.click_settings),
                 Some(bar::Hit::LaptopKb) => {
                     if let Err(e) = self.set_laptop_kb(None) {
                         eprintln!("bongobar: laptop keyboard: {e}");
@@ -2166,6 +2276,7 @@ impl App {
                 }
                 _ => {}
             },
+            PointerEventKind::Press { button: BTN_RIGHT, .. } if hover == Some(bar::Hit::Caffeine) => self.open_caffeine_menu(i),
             PointerEventKind::Press { button: BTN_RIGHT | BTN_MIDDLE, .. } if hover == Some(bar::Hit::Notifs) => self.toggle_dnd(),
             _ => self.scroll_workspaces(hover, ev),
         }
