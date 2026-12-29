@@ -46,6 +46,9 @@ over it.
   within it; clicks pass through it. The workspaces move to its sides
   (`workspaces.on_frame`): the first display's down the left, an external one's down the right, a
   line from the bar to the far edge. Click and scroll there as in the bar.
+- **Glass** (`bar.glass`, off by default): the bar and the frame are see-through while their
+  display's workspace has no windows, and turn solid when one opens. A layer rule in Hyprland's
+  config frosts it (in the example config). Hyprland only.
 - **Notifications:** an `org.freedesktop.Notifications` server.
   - Toasts appear in the top corner on the notifications' side (`notifications.position`), and
     the centre runs the height of that side. Both sit flush against the bar and the screen edge,
@@ -96,7 +99,7 @@ bongobar ipc sound [on|off|toggle|packs|pack <folder>]
 bongobar ipc critters [dock|float|toggle|list]
 bongobar ipc critter add [display]
 bongobar ipc critter move <id> <display>
-bongobar --snapshot out.png [clock|wifi|battery|notifs|cat|displays|<workspace>]
+bongobar --snapshot out.png [clock|wifi|battery|notifs|cat|displays|glass|<workspace>]
                              draw the bar and the popups to PNGs, without Wayland
 ```
 

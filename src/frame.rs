@@ -53,8 +53,17 @@ pub fn across(width: u32, radius: f32, corners: bool) -> u32 {
 
 /// Draws one edge on a surface `w`×`h` logical: a band `width` thick along the
 /// screen edge and, with `corners`, a rounded inside corner of `radius` at each end of its free
-/// height, for a bar on `bar`
-pub fn draw(pm: &mut Pixmap, bar: Edge, edge: Edge, corners: bool, (w, h): (f32, f32), width: f32, radius: f32, col: Rgba) {
+/// height, for a bar on `bar`. `glass` is how see-through it is, 0 for not at all.
+pub fn draw(pm: &mut Pixmap, bar: Edge, edge: Edge, corners: bool, (w, h): (f32, f32), width: f32, radius: f32, col: Rgba, glass: f32) {
+    band(pm, bar, edge, corners, (w, h), width, radius, col, if glass > 0.0 { 0.0 } else { OVERLAP });
+    if glass > 0.0 {
+        // drawn solid first, so where its parts meet doesn't show
+        draw::fade(pm, 1.0 - glass);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn band(pm: &mut Pixmap, bar: Edge, edge: Edge, corners: bool, (w, h): (f32, f32), width: f32, radius: f32, col: Rgba, overlap: f32) {
     draw::clear(pm, Rgba(0, 0, 0, 0));
     // logical to buffer pixels, per axis: the buffer is rounded up to whole pixels and stretched
     // over the surface, so its last row and column are the screen's edge
@@ -71,9 +80,10 @@ pub fn draw(pm: &mut Pixmap, bar: Edge, edge: Edge, corners: bool, (w, h): (f32,
         (x * sx, y * sy)
     };
     // the band reaches a pixel past its reserved width, under a window against it: at a fractional
-    // scale the two would otherwise both part-cover a pixel and the wallpaper shows in a seam
+    // scale the two would otherwise both part-cover a pixel and the wallpaper shows in a seam.
+    // Not when see-through: there it would show, darker, over the next edge's band
     let (x0, y0) = at(0.0, 0.0);
-    let (x1, y1) = at(len, width + OVERLAP);
+    let (x1, y1) = at(len, width + overlap);
     draw::rect(pm, x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs(), col);
     if !corners || radius <= 0.0 {
         return;
@@ -108,7 +118,7 @@ mod tests {
         let (t, r) = (8.0, 20.0);
         let (w, h) = (across(8, r, true) as f32, 300.0);
         let mut pm = Pixmap::new(w as u32, h as u32).unwrap();
-        draw(&mut pm, Edge::Top, Edge::Left, true, (w, h), t, r, Rgba(255, 255, 255, 255));
+        draw(&mut pm, Edge::Top, Edge::Left, true, (w, h), t, r, Rgba(255, 255, 255, 255), 0.0);
         let alpha = |x: u32, y: u32| pm.pixel(x, y).unwrap().alpha();
         assert_eq!(alpha(2, 150), 255, "the band");
         assert_eq!(alpha(20, 150), 0, "inside, mid-edge: clear");
@@ -117,7 +127,7 @@ mod tests {
         assert_eq!(alpha(20, h as u32 - 2), 0, "under the far band: left to it");
         assert_eq!(alpha(26, 18), 0, "past the curve: clear");
         // under a bar at the bottom, the same upside down
-        draw(&mut pm, Edge::Bottom, Edge::Left, true, (w, h), t, r, Rgba(255, 255, 255, 255));
+        draw(&mut pm, Edge::Bottom, Edge::Left, true, (w, h), t, r, Rgba(255, 255, 255, 255), 0.0);
         let alpha = |x: u32, y: u32| pm.pixel(x, y).unwrap().alpha();
         assert_eq!((alpha(9, 9), alpha(9, h as u32 - 2), alpha(20, 2)), (255, 255, 0));
     }
@@ -129,5 +139,16 @@ mod tests {
             assert!(e[0].1 && e[1].1 && !e[2].1);
             assert!(e.iter().all(|(x, _)| *x != bar));
         }
+    }
+
+    #[test]
+    fn glass_is_even_and_doesnt_overlap() {
+        let (t, r) = (12.0, 20.0);
+        let (w, h) = (across(12, r, true) as f32, 300.0);
+        let mut pm = Pixmap::new(w as u32, h as u32).unwrap();
+        draw(&mut pm, Edge::Top, Edge::Left, true, (w, h), t, r, Rgba(14, 14, 14, 255), 0.4);
+        let alpha = |x: u32, y: u32| pm.pixel(x, y).unwrap().alpha();
+        assert_eq!([alpha(0, 150), alpha(11, 150), alpha(12, 0), alpha(12, 287)], [153; 4]);
+        assert_eq!([alpha(12, 150), alpha(12, 295), alpha(31, 150)], [0; 3], "no reach past the band");
     }
 }

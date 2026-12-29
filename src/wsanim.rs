@@ -100,6 +100,30 @@ fn ease(p: f64) -> f32 {
     (1.0 - (1.0 - p).powi(3)) as f32
 }
 
+/// One number on its way to another
+#[derive(Default)]
+pub struct Fade(Option<(f32, f32, f64)>);
+
+impl Fade {
+    /// Sends it towards `target` from wherever it is at `now`; the first time it starts there
+    pub fn set(&mut self, target: f32, now: f64, dur: f64) {
+        self.0 = match self.0 {
+            Some((_, to, _)) if to == target => return,
+            Some(_) => Some((self.at(now, dur), target, now)),
+            None => Some((target, target, f64::NEG_INFINITY)),
+        };
+    }
+
+    pub fn at(&self, now: f64, dur: f64) -> f32 {
+        let Some((from, to, start)) = self.0 else { return 0.0 };
+        if self.busy(now, dur) { mix(from, to, ease((now - start) / dur)) } else { to }
+    }
+
+    pub fn busy(&self, now: f64, dur: f64) -> bool {
+        self.0.is_some_and(|(_, _, start)| now - start < dur)
+    }
+}
+
 /// Every slot's transition, by workspace id
 #[derive(Default)]
 pub struct Anim {
@@ -191,6 +215,21 @@ mod tests {
         let s = a.slot(1, 1.1).unwrap();
         assert_eq!(s.t, 0.0);
         assert_eq!(s.now().length, halfway);
+    }
+
+    #[test]
+    fn a_fade_turns_back_from_where_it_is() {
+        let mut f = Fade::default();
+        f.set(0.4, 0.0, 0.2);
+        assert_eq!((f.at(0.0, 0.2), f.busy(0.0, 0.2)), (0.4, false), "the first time there at once");
+        f.set(0.0, 1.0, 0.2);
+        let half = f.at(1.1, 0.2);
+        assert!(half > 0.0 && half < 0.4 && f.busy(1.1, 0.2));
+        f.set(0.4, 1.1, 0.2);
+        assert_eq!(f.at(1.1, 0.2), half);
+        assert_eq!((f.at(1.4, 0.2), f.busy(1.4, 0.2)), (0.4, false));
+        f.set(0.0, 2.0, 0.0);
+        assert_eq!(f.at(2.0, 0.0), 0.0, "no duration: at once");
     }
 
     #[test]

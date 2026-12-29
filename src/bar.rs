@@ -14,6 +14,8 @@ pub struct Model {
     pub time: String,
     pub date: String,
     pub ws: crate::hypr::Workspaces,
+    /// How see-through the bar's background is: 0 with windows on its workspace
+    pub glass: f32,
     /// The focused window's program: empty with none focused, None where it can't be known
     pub app: Option<String>,
     /// That program's menu is open under this bar
@@ -192,6 +194,9 @@ fn sections(t: &Theme, _: &Model) -> [(Vec<Module>, Side); 3] {
 pub fn draw(c: &mut Ctx, w: f32, m: &Model, hover: Option<Hit>) -> Hits {
     let t = c.theme;
     draw::clear(c.pm, t.bg);
+    if m.glass > 0.0 {
+        draw::fade(c.pm, 1.0 - m.glass);
+    }
     let mut hits = Hits::default();
 
     // Measure each section, then place and draw it

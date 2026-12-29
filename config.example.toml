@@ -17,6 +17,11 @@ text_size = 13          # battery %, hover details
 frame = false
 frame_width = 8
 frame_radius = 20
+# See-through while the workspace shown has no windows, solid once one opens (Hyprland only). For
+# frosted glass have Hyprland blur what's behind, in its Lua config:
+#   hl.layer_rule({ match = { namespace = "^bongobar(-frame)?$" }, blur = true, ignore_alpha = 0.1 })
+glass = false
+glass_opacity = 0.65    # how much of the bar's colour is left: 0 clear, 1 solid
 
 [layout]
 # What sits where, in order, from: workspaces, clock, critters, wifi, battery, notifications,

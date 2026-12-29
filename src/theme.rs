@@ -84,6 +84,9 @@ struct BarFile {
     frame: bool,
     frame_width: u32,
     frame_radius: f32,
+    /// Let the background show through the bar and the frame while no window is open
+    glass: bool,
+    glass_opacity: f32,
 }
 
 impl Default for BarFile {
@@ -96,6 +99,8 @@ impl Default for BarFile {
             frame: false,
             frame_width: 8,
             frame_radius: 20.0,
+            glass: false,
+            glass_opacity: 0.65,
         }
     }
 }
@@ -448,6 +453,8 @@ pub struct Theme {
     pub frame: bool,
     pub frame_width: u32,
     pub frame_radius: f32,
+    /// How see-through the bar and the frame are on a workspace with no windows; 0: not at all
+    pub glass: f32,
     pub padding: f32,
     pub text_size: f32,
     pub left: Vec<Module>,
@@ -597,6 +604,7 @@ impl Theme {
             frame: f.bar.frame,
             frame_width: f.bar.frame_width.clamp(1, 200),
             frame_radius: f.bar.frame_radius.clamp(0.0, 200.0),
+            glass: if f.bar.glass { 1.0 - f.bar.glass_opacity.clamp(0.0, 1.0) } else { 0.0 },
             bg: k.background.0,
             pill: k.pill.0,
             pill_hi: k.pill_hover.0,

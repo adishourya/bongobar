@@ -175,6 +175,15 @@ pub fn blend_mask(pm: &mut Pixmap, x: i32, y: i32, w: usize, h: usize, mask: &[u
     }
 }
 
+/// Makes everything drawn so far `opacity` as solid
+pub fn fade(pm: &mut Pixmap, opacity: f32) {
+    let k = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+    for p in pm.pixels_mut() {
+        let m = |v: u8| (v as u32 * k / 255) as u8;
+        *p = PremultipliedColorU8::from_rgba(m(p.red()), m(p.green()), m(p.blue()), m(p.alpha())).unwrap_or(*p);
+    }
+}
+
 pub fn clear(pm: &mut Pixmap, col: Rgba) {
     pm.fill(Color::from_rgba8(col.0, col.1, col.2, col.3));
 }

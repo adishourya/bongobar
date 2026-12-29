@@ -161,6 +161,8 @@ struct BarSurf {
     ws_active: i32,
     /// Its workspace slots on their way between looks
     ws_anim: wsanim::Anim,
+    /// How see-through it and its frame are, on the way between glass and solid
+    glass: wsanim::Fade,
     /// The frame along its display's other edges (bar.frame), one surface per edge
     frames: Vec<FrameSurf>,
     /// What the frames were made for: the bar's edge, the band's width, the corners' radius
@@ -432,6 +434,7 @@ impl App {
             rail_hover: None,
             ws_active,
             ws_anim: wsanim::Anim::new(self.theme.ws.animate),
+            glass: Default::default(),
             frames: Vec::new(),
             frame_made: None,
             pet: tabby::Pet::default(),
@@ -1243,9 +1246,12 @@ impl App {
 
     /// The workspaces need drawing again, wherever they are
     fn strips_dirty(&mut self) {
-        if rail::shown(&self.theme) {
+        // glass changes with the workspace, on the bar and the frame both
+        let (rail, glass) = (rail::shown(&self.theme), self.theme.glass > 0.0);
+        if rail || glass {
             self.bars.iter_mut().for_each(BarSurf::rail_dirty);
-        } else {
+        }
+        if !rail || glass {
             self.bars_dirty();
         }
     }
@@ -1261,7 +1267,7 @@ impl App {
     }
 
     fn ws_busy(&self, now: f64) -> bool {
-        self.bars.iter().any(|b| b.ws_anim.busy(now))
+        self.bars.iter().any(|b| b.ws_anim.busy(now) || b.glass.busy(now, self.theme.ws.animate))
     }
 
     /// Sends each bar's slots towards their states' looks (each bar with its own display's
@@ -1272,6 +1278,9 @@ impl App {
         let mut ws = self.model.ws.clone();
         for b in &mut self.bars {
             ws.active = b.ws_active;
+            // elsewhere it isn't known which workspaces have windows
+            let clear = self.hyprland && ws.is_empty(b.ws_active);
+            b.glass.set(if clear { self.theme.glass } else { 0.0 }, now, self.theme.ws.animate);
             for id in 1..=last {
                 let target = self.theme.ws.target(wsanim::state(&ws, id), id);
                 b.ws_anim.set(id, target, now);
@@ -1416,6 +1425,7 @@ impl App {
             b.tabby_dirty = false;
             // its own display's workspace, for this bar only
             self.model.ws.active = b.ws_active;
+            self.model.glass = b.glass.at(now, self.theme.ws.animate);
             self.model.here.clone_from(&b.name);
             self.model.app_menu = b.app_menu;
             // the tabbies are drawn after, over a kept copy of the bar under them
@@ -1533,7 +1543,8 @@ fn icon_font(t: &theme::Theme) -> Option<draw::Text> {
 
 /// `bongobar --snapshot out.png [hover]`: draws the bar offscreen with live data and writes a PNG,
 /// without connecting to Wayland. For checking the look without touching the desktop. With hover
-/// "displays" it makes up a second display holding workspaces 6 to 10.
+/// "displays" it makes up a second display holding workspaces 6 to 10; with "glass" the bar is as
+/// on a workspace with no windows.
 fn snapshot(path: &str, hover: Option<&str>) {
     let theme = theme::Theme::load().unwrap_or_else(|e| {
         eprintln!("bongobar: {e}");
@@ -1553,7 +1564,8 @@ fn snapshot(path: &str, hover: Option<&str>) {
             homes: (1..=10).map(|i| (i, if i < 6 { "eDP-1" } else { "HDMI-A-1" }.to_string())).collect(),
         }),
         app: Some(appname::of("brave-browser").name),
-        app_menu: true,
+        app_menu: hover != Some("glass"),
+        glass: if hover == Some("glass") { theme.glass } else { 0.0 },
         battery: sys::battery(),
         ssid: if matches!(net, sys::Net::Wifi(_)) { sys::ssid() } else { None },
         net,
@@ -1603,7 +1615,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
                 let across = frame::across(theme.frame_width, theme.frame_radius, corners) as f32;
                 let (fw, fh) = if corners { (across, side_h) } else { (w - 2.0 * band, across) };
                 let mut f = new(fw, fh);
-                frame::draw(&mut f, theme.edge, edge, corners, (fw, fh), band, theme.frame_radius, theme.bg);
+                frame::draw(&mut f, theme.edge, edge, corners, (fw, fh), band, theme.frame_radius, theme.bg, model.glass);
                 if let Some(side) = rail_side(&theme, edge) {
                     let mut ctx = bar::Ctx { pm: &mut f, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
                     rail::draw(&mut ctx, &model, hover, side, (fw, fh));
@@ -2420,7 +2432,7 @@ impl App {
                 f.dirty = false;
                 let (w, h) = (f.panel.w as f32, f.panel.h as f32);
                 let band = t.frame_width as f32;
-                frame::draw(f.panel.canvas(), t.edge, f.edge, f.corners, (w, h), band, t.frame_radius, t.bg);
+                frame::draw(f.panel.canvas(), t.edge, f.edge, f.corners, (w, h), band, t.frame_radius, t.bg, b.glass.at(now, t.ws.animate));
                 // clicks go through to whatever is under it, but for a side with workspaces
                 let mut input = (0, 0, 0, 0);
                 if let Some(side) = rail_side(t, f.edge) {

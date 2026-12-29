@@ -139,6 +139,12 @@ impl Workspaces {
         self.per_monitor.iter().find(|(n, _)| n == name).map_or(self.active, |(_, id)| *id)
     }
 
+    /// Whether workspace `id` has no windows, not even ones that float. Never for a named one
+    /// (below 0), whose windows aren't kept.
+    pub fn is_empty(&self, id: i32) -> bool {
+        id > 0 && !self.occupied.contains(&id)
+    }
+
     /// The last workspace to show: the highest in use on any monitor, at least `shown`
     pub fn last(&self, shown: i32) -> i32 {
         let on = self.per_monitor.iter().map(|(_, id)| *id);
