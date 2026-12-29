@@ -142,15 +142,14 @@ fn painters() -> Vec<u32> {
 }
 
 /// How bright a picture looks, from 0 black to 1 white.
-fn brightness(p: &Path) -> Option<f32> {
-    let small = image::open(thumbnail(p)?).ok()?.to_rgb8();
+fn brightness(small: &image::RgbImage) -> f32 {
     let seen = |p: &image::Rgb<u8>| {
         let f = |v: u8| (v as f32 / 255.0).powf(2.2);
         let y = 0.2126 * f(p.0[0]) + 0.7152 * f(p.0[1]) + 0.0722 * f(p.0[2]);
         // CIE lightness: as the eye takes it, not as the light measures.
         if y > 0.008856 { 1.16 * y.cbrt() - 0.16 } else { 9.033 * y }
     };
-    Some(small.pixels().map(seen).sum::<f32>() / small.pixels().len().max(1) as f32)
+    small.pixels().map(seen).sum::<f32>() / small.pixels().len().max(1) as f32
 }
 
 /// Where the bar reads how bright each display's wallpaper is.
@@ -167,7 +166,8 @@ pub fn light() -> bool {
 /// Tells the bar how bright they are, for its light mode.
 pub fn tell_bar(w: &Walls) {
     let all = w.all.iter().map(|p| ("*", p)).chain(w.displays.iter().map(|(n, p)| (n.as_str(), p)));
-    let now: BTreeMap<&str, f32> = all.filter_map(|(n, p)| Some((n, (brightness(&p.image)? * 100.0).round() / 100.0))).collect();
+    let of = |p: &Path| Some(brightness(&image::open(thumbnail(p)?).ok()?.to_rgb8()));
+    let now: BTreeMap<&str, f32> = all.filter_map(|(n, p)| Some((n, (of(&p.image)? * 100.0).round() / 100.0))).collect();
     let Ok(text) = serde_json::to_string(&now) else { return };
     let file = bright_file();
     if std::fs::read_to_string(&file).is_ok_and(|old| old == text) {
@@ -310,18 +310,9 @@ mod tests {
 
     #[test]
     fn tells_light_from_dark() {
-        let dir = std::env::temp_dir().join(format!("dials-bright-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let of = |v: u8| {
-            let p = dir.join(format!("{v}.png"));
-            image::RgbImage::from_pixel(64, 48, image::Rgb([v; 3])).save(&p).unwrap();
-            let b = brightness(&p).unwrap();
-            let _ = std::fs::remove_file(thumbnail(&p).unwrap());
-            b
-        };
+        let of = |v: u8| brightness(&image::RgbImage::from_pixel(64, 48, image::Rgb([v; 3])));
         let (dark, mid, white) = (of(20), of(119), of(255));
         assert!(dark < 0.1 && (0.45..0.55).contains(&mid) && white > 0.99, "{dark} {mid} {white}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
