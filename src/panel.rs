@@ -89,10 +89,6 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn new(g: &Globals, qh: &QueueHandle<App>, spec: Spec) -> Self {
-        Self::new_on(g, qh, spec, None)
-    }
-
     /// The same, on a given output (else the compositor picks)
     pub fn new_on(g: &Globals, qh: &QueueHandle<App>, spec: Spec, output: Option<&WlOutput>) -> Self {
         let surface = g.compositor.create_surface(qh);

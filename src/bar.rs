@@ -117,6 +117,24 @@ impl Ctx<'_> {
         }
     }
 
+    /// Fills the corner two edges make at (x, y), hollow side out: `dx` along one and `dy` along
+    /// the other, their signs saying which way
+    pub fn fillet(&mut self, x: f32, y: f32, dx: f32, dy: f32, c: Rgba) {
+        if !self.dry {
+            let s = self.s;
+            draw::fillet(self.pm, x * s, y * s, dx * s, dy * s, c);
+        }
+    }
+
+    /// On glass, leaves the frame's inside corner at (x, y) to the frame: two see-through layers over
+    /// each other would show darker
+    pub fn leave_corner(&mut self, x: f32, y: f32, left: bool, up: bool, glass: f32) {
+        let (r, s) = (self.theme.frame_radius, self.s);
+        if self.theme.frame && glass > 0.0 && !self.dry {
+            draw::cut_fillet(self.pm, x * s, y * s, if left { -r * s } else { r * s }, if up { -r * s } else { r * s });
+        }
+    }
+
     /// The outline of a rounded rectangle, `width` thick, inside its bounds
     pub fn rounded_ring(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: Rgba) {
         if !self.dry {

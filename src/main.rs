@@ -28,6 +28,7 @@ mod sound;
 mod sys;
 mod tabby;
 mod theme;
+mod wallpaper;
 mod wsanim;
 
 use smithay_client_toolkit::{
@@ -84,6 +85,10 @@ pub struct App {
 
     text: draw::Text,
     theme: theme::Theme,
+    /// The same in light mode
+    light_theme: theme::Theme,
+    /// How bright the wallpapers are, by display
+    wallpapers: std::collections::HashMap<String, f32>,
     /// The config file's text as last read, so repeated events for one save are ignored
     config_text: Option<String>,
     clock_timer: Option<RegistrationToken>,
@@ -159,6 +164,8 @@ struct BarSurf {
     /// (on its left side, on its right)
     rail_hits: [bar::Hits; 2],
     rail_hover: Option<bar::Hit>,
+    /// In light mode
+    light: bool,
     /// The workspace shown on its display
     ws_active: i32,
     /// Its workspace slots on their way between looks
@@ -197,6 +204,8 @@ fn rail_side(t: &theme::Theme, edge: theme::Edge) -> Option<rail::Side> {
 /// A notification surface and what is drawn on it
 struct Popup {
     panel: Panel,
+    /// The display it was put on
+    on: String,
     cards: Vec<popup::Card>,
     hits: popup::Hits,
     hover: Option<popup::PopHit>,
@@ -204,8 +213,8 @@ struct Popup {
 }
 
 impl Popup {
-    fn new(panel: Panel) -> Self {
-        Popup { panel, cards: Vec::new(), hits: popup::Hits::default(), hover: None, dirty: true }
+    fn new(panel: Panel, on: String) -> Self {
+        Popup { panel, on, cards: Vec::new(), hits: popup::Hits::default(), hover: None, dirty: true }
     }
 }
 
@@ -221,6 +230,8 @@ enum MenuFrom {
 
 struct Menu {
     panel: Panel,
+    /// The display it is on
+    on: String,
     from: MenuFrom,
     items: Vec<menu::Item>,
     /// Which corners are round: not the ones against the bar and the frame
@@ -347,26 +358,29 @@ impl App {
             let toast_w = self.theme.toast_w;
             let w = toast_w - 2.0 * popup::TOAST_PAD;
             let cards: Vec<_> = shown.iter().map(|n| popup::card(&mut self.text, s, n, w, 3)).collect();
-            let h = popup::toasts_height(&cards).ceil() as u32;
+            let flare = popup::flare(&self.theme);
+            let (sw, h) = ((toast_w + flare) as u32, (popup::toasts_height(&cards) + flare).ceil() as u32);
+            let (on, output) = self.popup_display(self.toasts.is_some());
             let p = self.toasts.get_or_insert_with(|| {
-                Popup::new(Panel::new(
+                Popup::new(Panel::new_on(
                     &self.g,
                     &self.qh,
                     Spec {
                         namespace: "bongobar-toasts",
                         layer: Layer::Overlay,
                         anchor: toast_anchor(&self.theme),
-                        size: (toast_w as u32, h),
+                        size: (sw, h),
                         exclusive: 0,
                         margin: (0, 0, 0, 0),
                         keyboard: KeyboardInteractivity::None,
                     },
-                ))
+                    output.as_ref(),
+                ), on)
             });
             if !p.panel.configured && p.cards.is_empty() {
                 p.panel.scale120 = scale120;
             }
-            p.panel.resize(toast_w as u32, h);
+            p.panel.resize(sw, h);
             p.cards = cards;
             p.dirty = true;
         }
@@ -374,7 +388,7 @@ impl App {
         // Centre
         if let Some(p) = self.centre.as_mut() {
             let w = self.theme.centre_w - 2.0 * 14.0;
-            p.panel.resize(self.theme.centre_w as u32, 0);
+            p.panel.resize((self.theme.centre_w + popup::flare(&self.theme)) as u32, 0);
             p.cards = history.iter().map(|n| popup::card(&mut self.text, s, n, w, 6)).collect();
             p.dirty = true;
         }
@@ -417,6 +431,47 @@ impl App {
             .or_else(|| all.into_iter().next().map(|d| d.0))
     }
 
+    /// The display a popup goes on, the focused one; not asked for when it's there `already`
+    fn popup_display(&self, already: bool) -> (String, Option<wl_output::WlOutput>) {
+        let name = if already { None } else { self.focused_display() }.unwrap_or_default();
+        let output = self.bars.iter().find(|b| b.name == name).map(|b| b.output.clone());
+        (name, output)
+    }
+
+    /// The colours on a display, and how see-through its bar is now
+    fn look_on(&self, name: &str) -> (bool, f32) {
+        self.bars.iter().find(|b| b.name == name).map_or((false, 0.0), |b| (b.light, b.glass.at(self.secs(), self.theme.ws.animate)))
+    }
+
+    /// Whether a display's bar is light: as the config says, or as its wallpaper is
+    fn light_on(&self, output: &wl_output::WlOutput) -> bool {
+        match self.theme.mode {
+            theme::Mode::Dark => false,
+            theme::Mode::Light => true,
+            theme::Mode::Auto => {
+                let about = self.output.info(output).and_then(|i| i.description).unwrap_or_default();
+                wallpaper::light(&self.wallpapers, &about)
+            }
+        }
+    }
+
+    /// Looks again at which bars are light
+    fn relight(&mut self) {
+        for i in 0..self.bars.len() {
+            self.bars[i].light = self.light_on(&self.bars[i].output);
+        }
+        self.retarget_ws();
+        self.bars.iter_mut().for_each(BarSurf::rail_dirty);
+        self.bars_dirty();
+        self.popups_dirty();
+        self.floaters.iter_mut().for_each(|f| f.dirty = true);
+    }
+
+    fn popups_dirty(&mut self) {
+        self.toasts.iter_mut().chain(&mut self.centre).for_each(|p| p.dirty = true);
+        self.menu.iter_mut().for_each(|m| m.dirty = true);
+    }
+
     /// Puts a bar on a display that has none
     fn make_bar(&mut self, output: wl_output::WlOutput) {
         if self.bar_on(&output).is_some() {
@@ -425,7 +480,9 @@ impl App {
         let name = self.output.info(&output).and_then(|i| i.name).unwrap_or_default();
         let panel = Panel::new_on(&self.g, &self.qh, bar_spec(&self.theme), Some(&output));
         let ws_active = self.model.ws.active_on(&name);
+        let light = self.light_on(&output);
         self.bars.push(BarSurf {
+            light,
             output,
             name,
             panel,
@@ -573,9 +630,10 @@ impl App {
             return;
         }
         let scale120 = self.scale120();
-        let centre_w = self.theme.centre_w as u32;
+        let centre_w = (self.theme.centre_w + popup::flare(&self.theme)) as u32;
+        let (on, output) = self.popup_display(!open);
         self.centre = open.then(|| {
-            let mut p = Popup::new(Panel::new(
+            let mut p = Popup::new(Panel::new_on(
                 &self.g,
                 &self.qh,
                 Spec {
@@ -587,7 +645,8 @@ impl App {
                     margin: (0, 0, 0, 0),
                     keyboard: KeyboardInteractivity::Exclusive,
                 },
-            ));
+                output.as_ref(),
+            ), on);
             p.panel.scale120 = scale120;
             p
         });
@@ -686,6 +745,10 @@ impl App {
                 }
             }
             ["caffeine", ..] => return "error: caffeine isn't in the bar ([layout] in config.toml)".into(),
+            ["wallpaper"] => {
+                self.wallpapers = wallpaper::load();
+                self.relight();
+            }
             ["critters", "list"] => {
                 let lines: Vec<String> = self
                     .critters
@@ -1101,7 +1164,8 @@ impl App {
         let spec = Spec { namespace: "bongobar-menu", layer: Layer::Overlay, anchor, size, exclusive: -1, margin, keyboard: KeyboardInteractivity::None };
         let mut panel = Panel::new_on(&self.g, &self.qh, spec, output);
         panel.scale120 = scale120;
-        self.menu = Some(Menu { panel, from, items, round, hover: None, entered: false, dirty: true });
+        let on = output.and_then(|o| self.bars.iter().find(|b| b.output == *o)).map(|b| b.name.clone()).unwrap_or_default();
+        self.menu = Some(Menu { panel, on, from, items, round, hover: None, entered: false, dirty: true });
     }
 
     /// The item playing: a pack, or Off
@@ -1185,6 +1249,7 @@ impl App {
         if t == self.theme {
             return;
         }
+        self.light_theme = t.lit();
         let old = std::mem::replace(&mut self.theme, t);
         // a pack set in the config wins over the menu's
         if self.theme.sound_pack != old.sound_pack {
@@ -1249,7 +1314,7 @@ impl App {
             // new looks: the slots take them at once
             b.ws_anim = wsanim::Anim::new(animate);
         }
-        self.retarget_ws();
+        self.relight();
     }
 
     /// (Re)starts the clock timer: every minute, or every second when the format shows seconds.
@@ -1321,6 +1386,9 @@ impl App {
         if !rail || glass {
             self.bars_dirty();
         }
+        if glass {
+            self.popups_dirty();
+        }
     }
 
     /// The focused window's class: the bars show its program's name
@@ -1349,7 +1417,8 @@ impl App {
             let clear = self.hyprland && ws.is_empty(b.ws_active);
             b.glass.set(if clear { self.theme.glass } else { 0.0 }, now, self.theme.ws.animate);
             for id in 1..=last {
-                let target = self.theme.ws.target(wsanim::state(&ws, id), id);
+                let t = if b.light { &self.light_theme } else { &self.theme };
+                let target = t.ws.target(wsanim::state(&ws, id), id);
                 b.ws_anim.set(id, target, now);
             }
         }
@@ -1419,11 +1488,13 @@ impl App {
         let asked = self.secs();
         let sound_on = self.sound_on;
         for f in self.floaters.iter_mut().filter(|f| f.dirty && f.panel.configured) {
+            let light = self.bars.iter().any(|b| b.name == f.output && b.light);
+            let t = if light { &self.light_theme } else { &self.theme };
             drew = true;
             f.dirty = false;
             let (s, w, h) = (f.panel.scale(), f.panel.w as f32, f.panel.h as f32);
             let pm = f.panel.canvas();
-            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
+            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: t, art: &mut self.art, dry: false };
             let pose = f.shown.unwrap_or(tabby::Pose::still((tabby::Row::Sleep, 0)));
             float::draw(&mut ctx, pose, w, h, f.hover, sound_on);
             if std::mem::take(&mut self.want_frame) {
@@ -1438,22 +1509,29 @@ impl App {
             keep.extend(self.bars.iter().map(|b| (bar::tabby_size(&self.theme) * b.panel.scale()).round() as u32));
             self.art.forget_sizes_except(&keep);
         }
+        let (light, glass) = self.toasts.as_ref().map_or((false, 0.0), |p| self.look_on(&p.on));
         if let Some(p) = self.toasts.as_mut().filter(|p| p.dirty && p.panel.configured) {
+            let t = if light { &self.light_theme } else { &self.theme };
             p.dirty = false;
             let (s, w, h) = (p.panel.scale(), p.panel.w as f32, p.panel.h as f32);
             let pm = p.panel.canvas();
-            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
-            p.hits = popup::draw_toasts(&mut ctx, w, h, &p.cards, p.hover);
+            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: t, art: &mut self.art, dry: false };
+            p.hits = popup::draw_toasts(&mut ctx, w, h, &p.cards, p.hover, glass);
+            p.panel.set_input(&self.g, popup::toast_body(&self.theme, w, h).map(|v| v as i32).into());
             p.panel.present(&self.g.shm);
         }
+        let (light, glass) = self.centre.as_ref().map_or((false, 0.0), |p| self.look_on(&p.on));
         if let Some(p) = self.centre.as_mut().filter(|p| p.dirty && p.panel.configured) {
+            let t = if light { &self.light_theme } else { &self.theme };
             p.dirty = false;
             let (s, w, h) = (p.panel.scale(), p.panel.w as f32, p.panel.h as f32);
             self.centre_scroll = self.centre_scroll.clamp(0.0, popup::centre_max_scroll(&p.cards, h));
             let dnd = self.model.dnd;
             let pm = p.panel.canvas();
-            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
-            p.hits = popup::draw_centre(&mut ctx, w, h, &p.cards, dnd, self.centre_scroll, p.hover);
+            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: t, art: &mut self.art, dry: false };
+            p.hits = popup::draw_centre(&mut ctx, w, h, &p.cards, dnd, self.centre_scroll, p.hover, glass);
+            // clicks on the flares' hollow go to the window under it
+            p.panel.set_input(&self.g, popup::centre_body(&self.theme, w, h).map(|v| v as i32).into());
             p.panel.present(&self.g.shm);
         }
         let (now, last) = (self.secs(), self.model.ws.last(self.theme.ws.shown));
@@ -1505,7 +1583,7 @@ impl App {
             let s = b.panel.scale();
             let len = b.panel.w as f32;
             let pm = b.panel.canvas();
-            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
+            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: if b.light { &self.light_theme } else { &self.theme }, art: &mut self.art, dry: false };
             b.hits = bar::draw(&mut ctx, len, &self.model, b.hover);
             b.under.clear();
             if let Some(pose) = b.tabby {
@@ -1534,12 +1612,16 @@ impl App {
                 Some((_, items)) => (self.menu_current(items), 0),
                 None => (None, 0),
             };
+            let (light, glass) = self.look_on(&self.menu.as_ref().unwrap().on);
+            let t = if light { &self.light_theme } else { &self.theme };
             let m = self.menu.as_mut().unwrap();
+            // a tabby's menu floats by itself: solid
+            let glass = if matches!(m.from, MenuFrom::Floater(_)) { 0.0 } else { glass };
             m.dirty = false;
             let (s, w, h) = (m.panel.scale(), m.panel.w as f32, m.panel.h as f32);
             let pm = m.panel.canvas();
-            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: &self.theme, art: &mut self.art, dry: false };
-            menu::draw(&mut ctx, w, h, &m.items, m.round, menu::Marks { current, workspace, hover: m.hover });
+            let mut ctx = bar::Ctx { pm, text: &mut self.text, s, theme: t, art: &mut self.art, dry: false };
+            menu::draw(&mut ctx, w, h, &m.items, m.round, menu::Marks { current, workspace, hover: m.hover }, glass);
             m.panel.present(&self.g.shm);
         }
     }
@@ -1631,12 +1713,17 @@ fn icon_font(t: &theme::Theme) -> Option<draw::Text> {
 /// `bongobar --snapshot out.png [hover]`: draws the bar offscreen with live data and writes a PNG,
 /// without connecting to Wayland. For checking the look without touching the desktop. With hover
 /// "displays" it makes up a second display holding workspaces 6 to 10; with "glass" the bar is as
-/// on a workspace with no windows.
+/// on a workspace with no windows. The whole screen shows the panel with "notifs", toasts with
+/// "battery".
 fn snapshot(path: &str, hover: Option<&str>) {
     let theme = theme::Theme::load().unwrap_or_else(|e| {
         eprintln!("bongobar: {e}");
         theme::Theme::default()
     });
+    // the last word can be "light", for light mode, and "clear", for glass under the popups
+    let words: Vec<String> = std::env::args().skip(4).collect();
+    let said = |w: &str| words.iter().any(|x| x == w);
+    let theme = if theme.mode == theme::Mode::Light || said("light") { theme.lit() } else { theme };
     let font = theme::font_path(&theme.font).expect("font");
     let mut text = draw::Text::load(&font).expect("font");
     let net = sys::net();
@@ -1652,7 +1739,7 @@ fn snapshot(path: &str, hover: Option<&str>) {
         }),
         app: Some(appname::of("brave-browser").name),
         app_menu: hover != Some("glass"),
-        glass: if hover == Some("glass") { theme.glass } else { 0.0 },
+        glass: if hover == Some("glass") || said("clear") { theme.glass } else { 0.0 },
         battery: sys::battery(),
         ssid: if matches!(net, sys::Net::Wifi(_)) { sys::ssid() } else { None },
         net,
@@ -1693,14 +1780,14 @@ fn snapshot(path: &str, hover: Option<&str>) {
     let hits = bar::draw(&mut ctx, w, &model, hover);
     pm.save_png(path).expect("png");
     // The whole screen: the bar, the frame with the workspaces, and the program's menu
-    {
+    let mut screen = {
         use theme::Edge;
         let sh = screen_h;
         let (band, side_h) = (theme.frame_width as f32, sh - h);
         let px = |v: f32| (v * s).round() as i32;
         let new = |w: f32, h: f32| tiny_skia::Pixmap::new((w * s).ceil() as u32, (h * s).ceil() as u32).expect("pixmap");
         let mut screen = new(w, sh);
-        draw::clear(&mut screen, draw::Rgba::hex(0x4a5a6a));
+        draw::clear(&mut screen, draw::Rgba::hex(if said("light") { 0xb8cbd6 } else { 0x4a5a6a }));
         let bottom = theme.bottom();
         let top = if bottom { 0.0 } else { h };
         art::blit(&mut screen, &pm, 0, if bottom { px(sh - h) } else { 0 });
@@ -1731,11 +1818,11 @@ fn snapshot(path: &str, hover: Option<&str>) {
             let x0 = app_menu_start(&theme, span, mw);
             let mut f = new(mw, mh);
             let mut ctx = bar::Ctx { pm: &mut f, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
-            menu::draw(&mut ctx, mw, mh, &items, app_menu_place(&theme, x0).1, menu::Marks { workspace: 2, hover: Some((1, 0)), ..Default::default() });
+            menu::draw(&mut ctx, mw, mh, &items, app_menu_place(&theme, x0).1, menu::Marks { workspace: 2, hover: Some((1, 0)), ..Default::default() }, model.glass);
             art::blit(&mut screen, &f, px(app_menu_x(&theme, x0) as f32), px(if bottom { sh - h - mh } else { h }));
         }
-        screen.save_png(path.replace(".png", "-screen.png")).expect("png");
-    }
+        screen
+    };
 
     // The popups, with made-up notifications, next to it
     let now = std::time::Instant::now();
@@ -1762,17 +1849,35 @@ fn snapshot(path: &str, hover: Option<&str>) {
     let tw = theme.toast_w - 2.0 * popup::TOAST_PAD;
     let cards: Vec<_> = list.iter().map(|n| popup::card(&mut text, s, n, tw, 3)).collect();
     let th = popup::toasts_height(&cards);
-    let mut pm = tiny_skia::Pixmap::new((theme.toast_w * s) as u32, (th * s).ceil() as u32).expect("pixmap");
+    let (fw, fh) = (theme.toast_w + popup::flare(&theme), th + popup::flare(&theme));
+    let mut pm = tiny_skia::Pixmap::new((fw * s) as u32, (fh * s).ceil() as u32).expect("pixmap");
     let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
-    popup::draw_toasts(&mut ctx, theme.toast_w, th, &cards, Some(popup::PopHit::Close(2)));
+    popup::draw_toasts(&mut ctx, fw, fh, &cards, Some(popup::PopHit::Close(2)), model.glass);
     pm.save_png(path.replace(".png", "-toasts.png")).expect("png");
+    // where a popup sits on the screen, against the bar and the frame
+    let band = if theme.frame { theme.frame_width as f32 } else { 0.0 };
+    let place = |pm: &tiny_skia::Pixmap| {
+        // its far edges to the pixel, as its size was rounded
+        let px = |v: f32| (v * s).round() as i32;
+        let x = if theme.notifs_left { px(band) } else { px(w - band) - pm.width() as i32 };
+        (x, if theme.bottom() { px(screen_h - h) - pm.height() as i32 } else { px(h) })
+    };
+    if hover == Some(bar::Hit::Battery) {
+        let (x, y) = place(&pm);
+        art::blit(&mut screen, &pm, x, y);
+    }
 
-    let (cw, ch) = (theme.centre_w, 600.0);
-    let cards: Vec<_> = list.iter().map(|n| popup::card(&mut text, s, n, cw - 28.0, 6)).collect();
+    let (cw, ch) = (theme.centre_w + popup::flare(&theme), screen_h - h - band);
+    let cards: Vec<_> = list.iter().map(|n| popup::card(&mut text, s, n, theme.centre_w - 28.0, 6)).collect();
     let mut pm = tiny_skia::Pixmap::new((cw * s) as u32, (ch * s) as u32).expect("pixmap");
     let mut ctx = bar::Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
-    popup::draw_centre(&mut ctx, cw, ch, &cards, true, 0.0, Some(popup::PopHit::Clear));
+    popup::draw_centre(&mut ctx, cw, ch, &cards, true, 0.0, Some(popup::PopHit::Clear), model.glass);
     pm.save_png(path.replace(".png", "-centre.png")).expect("png");
+    if hover == Some(bar::Hit::Notifs) {
+        let (x, y) = place(&pm);
+        art::blit(&mut screen, &pm, x, y);
+    }
+    screen.save_png(path.replace(".png", "-screen.png")).expect("png");
 
     // The tabby's three rows, frame by frame, at floating size on the bar's colour, and at the
     // size it has docked in the bar beside them
@@ -1890,6 +1995,8 @@ fn main() {
         mood_timer: None,
         want_frame: false,
         frame_pending: None,
+        light_theme: theme.lit(),
+        wallpapers: wallpaper::load(),
         theme,
         // one per display, made as each is announced
         bars: Vec::new(),
@@ -2544,8 +2651,8 @@ impl App {
     fn draw_frames(&mut self) {
         let (now, last) = (self.secs(), self.model.ws.last(self.theme.ws.shown));
         let focused = self.model.ws.active;
-        let t = &self.theme;
         for b in &mut self.bars {
+            let t = if b.light { &self.light_theme } else { &self.theme };
             for f in b.frames.iter_mut().filter(|f| f.dirty && f.panel.configured) {
                 f.dirty = false;
                 let (w, h) = (f.panel.w as f32, f.panel.h as f32);

@@ -117,8 +117,10 @@ impl App {
         std::thread::spawn(move || {
             while let Ok(first) = paint.recv() {
                 // Only the last of a few quick clicks.
-                if let Err(e) = wall::show(&paint.try_iter().last().unwrap_or(first)) {
-                    let _ = trouble.send_blocking(Err(e));
+                let last = paint.try_iter().last().unwrap_or(first);
+                match wall::show(&last) {
+                    Ok(()) => wall::tell_bar(&last),
+                    Err(e) => drop(trouble.send_blocking(Err(e))),
                 }
             }
         });
@@ -152,6 +154,9 @@ impl App {
         }).detach();
 
         let (walls, trouble) = match Walls::load() { Ok(w) => (w, None), Err(e) => (Walls { folders: vec![wall::home("~/Pictures")], ..Default::default() }, Some(e)) };
+        // Wallpapers drawn before the bar had a light mode, or by something else.
+        let now = walls.clone();
+        std::thread::spawn(move || wall::tell_bar(&now));
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let folder = walls.folders.first().cloned().unwrap_or_default();

@@ -8,6 +8,9 @@
 font = "Martian Grotesk"
 
 [bar]
+# "dark": [colours]; "light": [light]; "auto": light on displays with a light wallpaper, as the
+# settings window finds them (or anything that writes them: see src/wallpaper.rs)
+mode = "auto"
 position = "top"        # "top" or "bottom"
 height = 34
 padding = 8             # from the screen edges to the first and last item
@@ -19,7 +22,7 @@ frame_width = 8
 frame_radius = 20
 # See-through while the workspace shown has no windows, solid once one opens (Hyprland only). For
 # frosted glass have Hyprland blur what's behind, in its Lua config:
-#   hl.layer_rule({ match = { namespace = "^bongobar(-frame)?$" }, blur = true, ignore_alpha = 0.1 })
+#   hl.layer_rule({ match = { namespace = "^bongobar(-frame|-centre|-toasts|-menu)?$" }, blur = true, ignore_alpha = 0.1 })
 glass = false
 glass_opacity = 0.65    # how much of the bar's colour is left: 0 clear, 1 solid
 
@@ -45,6 +48,18 @@ text_faint = "#767676"
 accent     = "#c7c7c7"
 on_accent  = "#404040"  # text on the accent
 urgent     = "#d78890"  # critical notifications, the unread dot
+
+[light]
+# The colours of light mode. Colours the items below give themselves are darkened to suit it.
+background = "#f1f1f1"
+pill       = "#e0e0e0"
+pill_hover = "#cfcfcf"
+text       = "#1b1b1b"
+text_dim   = "#4a4a4a"
+text_faint = "#808080"
+# accent    = "#4f7f8d"  # default: colours.accent, darkened until it stands out
+# on_accent = "#ffffff"  # default: white or black, whichever reads better
+urgent     = "#b93a4b"
 
 [clock]
 format = "%H:%M"            # strftime, as in `date +FORMAT`; with %S it ticks every second
@@ -179,3 +194,4 @@ timeout = 5             # seconds, when the sender doesn't say
 max_toasts = 3
 toast_width = 360
 centre_width = 380
+flare = 48              # how far the panel and the toasts sweep out into the bar and the edge; 0: square

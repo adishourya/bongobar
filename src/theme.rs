@@ -60,6 +60,7 @@ struct File {
     bar: BarFile,
     layout: LayoutFile,
     colours: ColoursFile,
+    light: LightFile,
     clock: ClockFile,
     window: WindowFile,
     workspaces: WsFile,
@@ -74,6 +75,8 @@ struct File {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct BarFile {
+    /// "dark", "light", or "auto": light over a light wallpaper
+    mode: String,
     /// Its thickness
     height: u32,
     /// "top" or "bottom"
@@ -101,6 +104,7 @@ impl Default for BarFile {
             frame: false,
             frame_width: 8,
             frame_radius: 20.0,
+            mode: "auto".into(),
             glass: false,
             glass_opacity: 0.65,
         }
@@ -249,6 +253,39 @@ impl Default for ColoursFile {
             accent: c(0xc7c7c7),
             on_accent: c(0x404040),
             urgent: c(0xd78890),
+        }
+    }
+}
+
+/// The colours of light mode
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LightFile {
+    background: Colour,
+    pill: Colour,
+    pill_hover: Colour,
+    text: Colour,
+    text_dim: Colour,
+    text_faint: Colour,
+    /// colours.accent, darkened until it stands out
+    accent: Option<Colour>,
+    /// Black or white, whichever reads better
+    on_accent: Option<Colour>,
+    urgent: Colour,
+}
+
+impl Default for LightFile {
+    fn default() -> Self {
+        LightFile {
+            background: c(0xf1f1f1),
+            pill: c(0xe0e0e0),
+            pill_hover: c(0xcfcfcf),
+            text: c(0x1b1b1b),
+            text_dim: c(0x4a4a4a),
+            text_faint: c(0x808080),
+            accent: None,
+            on_accent: None,
+            urgent: c(0xb93a4b),
         }
     }
 }
@@ -460,18 +497,66 @@ struct NotifsFile {
     max_toasts: usize,
     toast_width: f32,
     centre_width: f32,
+    /// How far the popups sweep out where they meet the bar and the edge
+    flare: f32,
 }
 
 impl Default for NotifsFile {
     fn default() -> Self {
-        NotifsFile { position: "right".into(), timeout: 5.0, max_toasts: 3, toast_width: 360.0, centre_width: 380.0 }
+        NotifsFile { position: "right".into(), timeout: 5.0, max_toasts: 3, toast_width: 360.0, centre_width: 380.0, flare: 48.0 }
     }
 }
 
 // ---- resolved, as the drawing code reads it ----
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode {
+    Dark,
+    Light,
+    /// By the wallpaper (wallpaper.rs)
+    Auto,
+}
+
+/// What the other colours are measured against, in light mode
+#[derive(Clone, Debug, PartialEq)]
+pub struct Light {
+    bg: Rgba,
+    pill: Rgba,
+    pill_hi: Rgba,
+    fg: Rgba,
+    fg_dim: Rgba,
+    fg_faint: Rgba,
+    accent: Option<Rgba>,
+    on_accent: Option<Rgba>,
+    urgent: Rgba,
+}
+
+/// WCAG's contrast between two colours, 1 to 21
+fn contrast(a: Rgba, b: Rgba) -> f32 {
+    let lum = |c: Rgba| {
+        let f = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * f(c.0) + 0.7152 * f(c.1) + 0.0722 * f(c.2)
+    };
+    let (a, b) = (lum(a) + 0.05, lum(b) + 0.05);
+    a.max(b) / a.min(b)
+}
+
+/// The colour, darkened until it stands out from a light `bg`
+fn darken(mut c: Rgba, bg: Rgba) -> Rgba {
+    while contrast(c, bg) < 3.2 && c.0.max(c.1).max(c.2) > 8 {
+        let f = |v: u8| (v as f32 * 0.95) as u8;
+        c = Rgba(f(c.0), f(c.1), f(c.2), c.3);
+    }
+    c
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
+    pub mode: Mode,
+    light: Light,
     pub bg: Rgba,
     pub pill: Rgba,
     pub pill_hi: Rgba,
@@ -541,6 +626,7 @@ pub struct Theme {
     pub toasts_max: usize,
     pub toast_w: f32,
     pub centre_w: f32,
+    pub flare: f32,
 }
 
 impl Default for Theme {
@@ -640,7 +726,25 @@ impl Theme {
                 _ => Err(format!("{what} must be \"{a}\" or \"{b}\", not \"{s}\"")),
             }
         };
+        let l = &f.light;
         Ok(Theme {
+            mode: match f.bar.mode.to_ascii_lowercase().as_str() {
+                "dark" => Mode::Dark,
+                "light" => Mode::Light,
+                "auto" => Mode::Auto,
+                m => return Err(format!("bar.mode must be \"dark\", \"light\" or \"auto\", not \"{m}\"")),
+            },
+            light: Light {
+                bg: l.background.0,
+                pill: l.pill.0,
+                pill_hi: l.pill_hover.0,
+                fg: l.text.0,
+                fg_dim: l.text_dim.0,
+                fg_faint: l.text_faint.0,
+                accent: l.accent.map(|c| c.0),
+                on_accent: l.on_accent.map(|c| c.0),
+                urgent: l.urgent.0,
+            },
             frame: f.bar.frame,
             frame_width: f.bar.frame_width.clamp(1, 200),
             frame_radius: f.bar.frame_radius.clamp(0.0, 200.0),
@@ -710,7 +814,42 @@ impl Theme {
             toasts_max: f.notifications.max_toasts.clamp(1, 10),
             toast_w: f.notifications.toast_width.clamp(200.0, 1200.0),
             centre_w: f.notifications.centre_width.clamp(200.0, 1200.0),
+            flare: f.notifications.flare.clamp(0.0, 120.0).round(),
         })
+    }
+
+    /// The same in light mode: [light]'s colours for [colours]' own, and any other the config gives
+    /// an item, darkened where it would be lost on the light background
+    pub fn lit(&self) -> Theme {
+        let l = &self.light;
+        let accent = l.accent.unwrap_or_else(|| darken(self.accent, l.bg));
+        let best = |on: Rgba| if contrast(on, Rgba::hex(0xffffff)) >= contrast(on, Rgba::hex(0x000000)) { Rgba::hex(0xffffff) } else { Rgba::hex(0x111111) };
+        let on_accent = l.on_accent.unwrap_or_else(|| best(accent));
+        let ink = |c: Rgba| match c {
+            c if c.3 == 0 => c,
+            c if c == self.fg => l.fg,
+            c if c == self.accent => accent,
+            c if c == self.urgent => l.urgent,
+            c if c == self.fg_dim => l.fg_dim,
+            c if c == self.fg_faint => l.fg_faint,
+            c if c == self.bg => l.bg,
+            c if c == self.on_accent => on_accent,
+            c => darken(c, l.bg),
+        };
+        let mut t = self.clone();
+        for look in &mut t.ws.states {
+            // a label on the accent is read against that, not the bar
+            let on = look.colour == self.accent && look.label_colour == self.on_accent;
+            (look.colour, look.label_colour) = (ink(look.colour), if on { on_accent } else { ink(look.label_colour) });
+        }
+        t.ws.hover = self.ws.hover.map(|c| if c == self.pill { l.pill } else { l.pill_hi });
+        t.ws.split = self.ws.split.map(|_| l.pill);
+        (t.clock, t.window) = (ink(self.clock), ink(self.window));
+        (t.bat_normal, t.bat_charging, t.bat_plugged, t.bat_low) = (ink(self.bat_normal), ink(self.bat_charging), ink(self.bat_plugged), ink(self.bat_low));
+        (t.bg, t.pill, t.pill_hi) = (l.bg, l.pill, l.pill_hi);
+        (t.fg, t.fg_dim, t.fg_faint) = (l.fg, l.fg_dim, l.fg_faint);
+        (t.accent, t.on_accent, t.urgent) = (accent, on_accent, l.urgent);
+        t
     }
 
     /// Parses a config file's text
@@ -824,6 +963,23 @@ mod tests {
         assert_eq!((e.length, e.outline, e.label.clone()), (4.0, 1.5, Icon::Text("·".into())));
         assert_eq!(t.left, vec![Module::Clock]);
         assert_eq!(t.right, vec![Module::Workspaces, Module::Notifications]);
+    }
+
+    #[test]
+    fn light_mode_reads_on_its_background() {
+        // colours as a dark bar has them: each must stand out once lit
+        let t = Theme::parse("[bar]\nmode = \"light\"\n[colours]\naccent = \"#88c0d0\"\n[battery]\nnormal = \"#e5e5e5\"\ncharging = \"#a3be8c\"\nlow = \"#bf616a\"\n[clock]\ncolour = \"#ebcb8b\"").unwrap();
+        assert_eq!(t.mode, Mode::Light);
+        let l = t.lit();
+        assert_eq!((l.bg, l.fg, l.bat_normal), (Rgba::hex(0xf1f1f1), Rgba::hex(0x1b1b1b), Rgba::hex(0x1b1b1b)));
+        for c in [l.fg, l.fg_dim, l.fg_faint, l.accent, l.urgent, l.clock, l.bat_charging, l.bat_low, l.ws.states[0].colour, l.ws.states[1].colour, l.ws.states[2].colour] {
+            assert!(contrast(c, l.bg) >= 3.0, "{c:?}");
+        }
+        assert!(contrast(l.on_accent, l.accent) >= 3.0);
+        assert_eq!((l.height, l.left.clone(), l.flare), (t.height, t.left.clone(), t.flare), "only colours change");
+        assert!(Theme::parse("[bar]\nmode = \"dim\"").is_err());
+        let own = Theme::parse("[light]\naccent = \"#ff0000\"").unwrap().lit();
+        assert_eq!(own.accent, Rgba::hex(0xff0000));
     }
 
     #[test]

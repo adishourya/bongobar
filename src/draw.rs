@@ -239,6 +239,43 @@ pub fn rounded_corners(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, 
     }
 }
 
+/// Puts `col` in place of what's there, see-through or not
+pub fn replace(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, col: Rgba) {
+    if let Some(r) = Rect::from_xywh(x, y, w, h) {
+        let paint = Paint { blend_mode: tiny_skia::BlendMode::Source, ..col.paint() };
+        pm.fill_rect(r, &paint, Transform::identity(), None);
+    }
+}
+
+/// The corner at (x, y) filled out to a quarter circle that is hollow towards (x + dx, y + dy)
+pub fn fillet(pm: &mut Pixmap, x: f32, y: f32, dx: f32, dy: f32, col: Rgba) {
+    if let Some(path) = fillet_path(x, y, dx, dy) {
+        pm.fill_path(&path, &col.paint(), FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+/// Clears what a fillet there would fill
+pub fn cut_fillet(pm: &mut Pixmap, x: f32, y: f32, dx: f32, dy: f32) {
+    if let Some(path) = fillet_path(x, y, dx, dy) {
+        let paint = Paint { blend_mode: tiny_skia::BlendMode::DestinationOut, ..Rgba(0, 0, 0, 255).paint() };
+        pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+fn fillet_path(x: f32, y: f32, dx: f32, dy: f32) -> Option<tiny_skia::Path> {
+    const K: f32 = 1.0 - 0.552_284_8; // a cubic's control distance for a quarter circle
+    let mut pb = PathBuilder::new();
+    // from a pixel inside what it joins: two edges sharing a pixel would show a seam between them
+    let (ix, iy) = (x - dx.signum(), y - dy.signum());
+    pb.move_to(ix, iy);
+    pb.line_to(x + dx, iy);
+    pb.line_to(x + dx, y);
+    pb.cubic_to(x + dx * K, y, x, y + dy * K, x, y + dy);
+    pb.line_to(ix, y + dy);
+    pb.close();
+    pb.finish()
+}
+
 pub fn circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Rgba) {
     if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
         pm.fill_path(&path, &col.paint(), FillRule::Winding, Transform::identity(), None);
@@ -276,6 +313,11 @@ mod tests {
     #[test]
     fn only_the_round_corners_are_cut() {
         let mut pm = Pixmap::new(40, 40).unwrap();
+        fillet(&mut pm, 40.0, 0.0, -20.0, 20.0, Rgba(255, 255, 255, 255));
+        let alpha = |x, y| pm.pixel(x, y).unwrap().alpha();
+        assert_eq!((alpha(38, 1), alpha(39, 12), alpha(28, 0)), (255, 255, 255), "along both edges");
+        assert_eq!((alpha(24, 16), alpha(30, 10), alpha(38, 30)), (0, 0, 0), "hollow outside, and nothing past it");
+        pm.fill(tiny_skia::Color::TRANSPARENT);
         rounded_corners(&mut pm, 0.0, 0.0, 40.0, 40.0, 16.0, [true, false, false, true], Rgba(255, 255, 255, 255));
         let alpha = |x: u32, y: u32| pm.pixel(x, y).unwrap().alpha();
         assert_eq!(alpha(0, 0), 0, "top-left round");

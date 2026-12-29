@@ -39,6 +39,10 @@ over it.
   external one on top; it comes back on by itself when the last external keyboard goes, or if
   bongobar exits. It grabs the laptop keyboard's `/dev/input` devices, so it works under any
   compositor. `bongobar ipc laptop-keyboard [on|off|toggle]`.
+- **Light mode** (`bar.mode`): dark, light, or by the wallpaper (the default), display by display,
+  so a bar over a light picture is light. `[light]` has its colours. The settings window works out
+  how bright the wallpapers it draws are; another wallpaper program can say so too
+  (`src/wallpaper.rs`), else the bar stays dark.
 - **Caffeine** (`caffeine` in `[layout]`, off by default): a cup that keeps the laptop from going
   to sleep, with the lid closed too. Click it to stay awake; the screen then stays on as well. The
   programs in `[caffeine] programs` turn it on by themselves while they run, and Claude Code while

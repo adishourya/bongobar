@@ -28,7 +28,7 @@ fn main() {
     let page = args.iter().find_map(|a| Page::named(a));
     match first {
         "restore" | "--restore" => {
-            if let Err(e) = wall::Walls::load().and_then(|w| wall::show(&w)) {
+            if let Err(e) = wall::Walls::load().and_then(|w| wall::show(&w).map(|()| wall::tell_bar(&w))) {
                 eprintln!("dials: {e}");
                 std::process::exit(1);
             }

@@ -125,37 +125,53 @@ fn cross(c: &mut Ctx, cx: f32, cy: f32, r: f32, col: Rgba) {
     draw::stroke_path(c.pm, pb, 1.6 * s, col);
 }
 
-/// The toast surface: the cards stacked from the top, on a clear background.
-pub fn draw_toasts(c: &mut Ctx, w: f32, h: f32, cards: &[Card], hover: Option<PopHit>) -> Hits {
+/// The toast surface: the cards stacked from the top, on a clear background. `glass` is how
+/// see-through the bar above it is.
+pub fn draw_toasts(c: &mut Ctx, w: f32, h: f32, cards: &[Card], hover: Option<PopHit>, glass: f32) -> Hits {
     let t = c.theme;
     draw::clear(c.pm, Rgba(0, 0, 0, 0));
-    // a column against the bar and the screen's edge, rounded only at its free corner
-    c.rounded_corners(0.0, 0.0, w, h, flush_radius(t), toast_corners(t), t.bg);
+    // a column against the bar and the screen's edge, flaring into both; round at its free corner
+    let r = flare(t);
+    let [x, top, w, h] = toast_body(t, w, h);
+    let (left, bottom) = (t.notifs_left, t.bottom());
+    let corner = if t.frame { t.frame_radius } else { 18.0 };
+    c.rounded_corners(x, top, w, h, corner, [!left && bottom, left && bottom, left && !bottom, !left && !bottom], t.bg);
+    let out = if left { r } else { -r };
+    let down = if bottom { -r } else { r };
+    let (free_x, edge_x) = if left { (x + w, x) } else { (x, x + w) };
+    let (bar_y, free_y) = if bottom { (top + h, top) } else { (top, top + h) };
+    c.fillet(free_x, bar_y, out, down, t.bg);
+    c.fillet(edge_x, free_y, out, down, t.bg);
+    if glass > 0.0 {
+        draw::fade(c.pm, 1.0 - glass);
+    }
+    c.leave_corner(edge_x, bar_y, !left, bottom, glass);
     let mut hits = Hits::default();
-    let mut y = TOAST_PAD;
+    let mut y = top + TOAST_PAD;
     for card in cards {
-        draw_card(c, card, TOAST_PAD, y, w - 2.0 * TOAST_PAD, hover, &mut hits);
+        draw_card(c, card, x + TOAST_PAD, y, w - 2.0 * TOAST_PAD, hover, &mut hits);
         y += card.h + GAP;
     }
     hits
 }
 
-/// The corners of flush surfaces: the frame's, so they match it
-fn flush_radius(t: &crate::theme::Theme) -> f32 {
-    if t.frame { t.frame_radius } else { 18.0 }
+/// How far the flares reach: where a surface runs into the bar, the frame or the screen's edge it
+/// sweeps outwards into it, hollow side out. The surface is that much bigger than what it shows.
+pub fn flare(t: &crate::theme::Theme) -> f32 {
+    t.flare
 }
 
-/// The panel touches the screen's edge on its side: its two corners away from it are round
-/// ([top-left, top-right, bottom-right, bottom-left])
-pub fn centre_corners(t: &crate::theme::Theme) -> [bool; 4] {
-    let away_right = t.notifs_left;
-    [!away_right, away_right, away_right, !away_right]
+/// What the panel shows in a surface of (w, h): beside it, away from its screen edge, the flares
+pub fn centre_body(t: &crate::theme::Theme, w: f32, h: f32) -> [f32; 4] {
+    let r = flare(t);
+    [if t.notifs_left { 0.0 } else { r }, 0.0, w - r, h]
 }
 
-/// The toasts sit in a corner: only the corner across from it is round
-pub fn toast_corners(t: &crate::theme::Theme) -> [bool; 4] {
-    let (right, bottom) = (t.notifs_left, !t.bottom());
-    [!right && !bottom, right && !bottom, right && bottom, !right && bottom]
+/// What the toasts show in a surface of (w, h): the flares are beside them, along the bar, and
+/// past them, down the screen's edge
+pub fn toast_body(t: &crate::theme::Theme, w: f32, h: f32) -> [f32; 4] {
+    let r = flare(t);
+    [if t.notifs_left { 0.0 } else { r }, if t.bottom() { r } else { 0.0 }, w - r, h - r]
 }
 
 /// How far the centre's list can scroll
@@ -164,26 +180,33 @@ pub fn centre_max_scroll(cards: &[Card], h: f32) -> f32 {
     (content - (h - HEADER - PAD)).max(0.0)
 }
 
-/// The notification centre: a rounded column with a header and the history, scrolled by `scroll`.
-pub fn draw_centre(c: &mut Ctx, w: f32, h: f32, cards: &[Card], dnd: bool, scroll: f32, hover: Option<PopHit>) -> Hits {
+/// The notification centre: a column flaring into the bar and the far edge, with a header and the history, scrolled by `scroll`.
+pub fn draw_centre(c: &mut Ctx, w: f32, h: f32, cards: &[Card], dnd: bool, scroll: f32, hover: Option<PopHit>, glass: f32) -> Hits {
     let t = c.theme;
     draw::clear(c.pm, Rgba(0, 0, 0, 0));
-    let (radius, corners) = (flush_radius(t), centre_corners(t));
-    c.rounded_corners(0.0, 0.0, w, h, radius, corners, t.bg);
+    let r = flare(t);
+    let [x, _, w, h] = centre_body(t, w, h);
+    c.rounded_corners(x, 0.0, w, h, 0.0, [false; 4], t.bg);
+    let (side, out) = if t.notifs_left { (x + w, r) } else { (x, -r) };
+    c.fillet(side, 0.0, out, r, t.bg);
+    c.fillet(side, h, out, -r, t.bg);
+    if glass > 0.0 {
+        draw::fade(c.pm, 1.0 - glass);
+    }
     let mut hits = Hits::default();
 
     // The list first, so the header paints over cards scrolled up under it
     let mut y = HEADER - scroll;
     for card in cards {
         if y + card.h > HEADER - 40.0 && y < h {
-            draw_card(c, card, PAD, y, w - 2.0 * PAD, hover, &mut hits);
+            draw_card(c, card, x + PAD, y, w - 2.0 * PAD, hover, &mut hits);
         }
         y += card.h + GAP;
     }
     if cards.is_empty() {
         let msg = "Nothing new";
         let mw = c.text_w(msg, 13.0);
-        c.text(msg, (w - mw) / 2.0, HEADER, h - HEADER - 40.0, 13.0, t.fg_faint);
+        c.text(msg, x + (w - mw) / 2.0, HEADER, h - HEADER - 40.0, 13.0, t.fg_faint);
     }
     // cards under the header should not be clickable
     hits.items.retain(|(_, [_, y0, _, y1])| *y1 > HEADER && *y0 < h);
@@ -192,11 +215,14 @@ pub fn draw_centre(c: &mut Ctx, w: f32, h: f32, cards: &[Card], dnd: bool, scrol
     }
 
     // Header
-    let [tl, tr, ..] = corners;
-    c.rounded_corners(0.0, 0.0, w, HEADER, radius, [tl, tr, false, false], t.bg);
-    c.text("Notifications", PAD + 2.0, 0.0, HEADER, 16.0, t.fg);
+    let bg = Rgba(t.bg.0, t.bg.1, t.bg.2, (t.bg.3 as f32 * (1.0 - glass)).round() as u8);
+    draw::replace(c.pm, x * c.s, 0.0, w * c.s, HEADER * c.s, bg);
+    let edge = if t.notifs_left { x } else { x + w };
+    c.leave_corner(edge, 0.0, !t.notifs_left, false, glass);
+    c.leave_corner(edge, h, !t.notifs_left, true, glass);
+    c.text("Notifications", x + PAD + 2.0, 0.0, HEADER, 16.0, t.fg);
 
-    let mut bx = w - PAD;
+    let mut bx = x + w - PAD;
     for (hit, label, on) in [(PopHit::Clear, "Clear", false), (PopHit::Dnd, "Silent", dnd)] {
         let lw = c.text_w(label, 12.0);
         let pw = lw + 24.0;
@@ -232,16 +258,15 @@ mod tests {
         assert_eq!(h.at(10.0, 60.0), None);
     }
 
-    /// Toasts top-right (bar on top) round their bottom-left; the panel on the right rounds its
-    /// left side; on the left, the other way round
+    /// The flares are on the side away from the screen's edge, and the toasts' also away from the bar
     #[test]
-    fn flush_corners() {
+    fn room_for_the_flares() {
         let t = crate::theme::Theme::parse("").unwrap();
-        assert_eq!(toast_corners(&t), [false, false, false, true]);
-        assert_eq!(centre_corners(&t), [true, false, false, true]);
-        let t = crate::theme::Theme::parse("[bar]\nposition = \"bottom\"\n[notifications]\nposition = \"left\"").unwrap();
-        assert_eq!(toast_corners(&t), [false, true, false, false]);
-        assert_eq!(centre_corners(&t), [false, true, true, false]);
+        assert_eq!(centre_body(&t, 428.0, 600.0), [48.0, 0.0, 380.0, 600.0]);
+        assert_eq!(toast_body(&t, 408.0, 148.0), [48.0, 0.0, 360.0, 100.0]);
+        let t = crate::theme::Theme::parse("[bar]\nposition = \"bottom\"\n[notifications]\nflare = 20\nposition = \"left\"").unwrap();
+        assert_eq!(centre_body(&t, 400.0, 600.0), [0.0, 0.0, 380.0, 600.0]);
+        assert_eq!(toast_body(&t, 380.0, 120.0), [0.0, 20.0, 360.0, 100.0]);
     }
 
     #[test]

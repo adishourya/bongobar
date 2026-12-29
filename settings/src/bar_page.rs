@@ -291,6 +291,7 @@ impl App {
             Err(e) => return vec![self.card("config.toml has a mistake", vec![self.note(e.clone()), file]).into_any_element()],
         };
         let mut look = vec![
+            self.choice_row(c, "Colours", "bar", "mode", &[("Dark", "dark"), ("Light", "light"), ("By wallpaper", "auto")], cx),
             self.choice_row(c, "Edge of the screen", "bar", "position", &[("Top", "top"), ("Bottom", "bottom")], cx),
             self.number_row(c, "Height", "", ("bar", "height", 2.0, 16.0, 200.0, " px"), cx),
             self.number_row(c, "Text size", "", ("bar", "text_size", 1.0, 6.0, 64.0, " px"), cx),
@@ -323,6 +324,7 @@ impl App {
                 self.choice_row(c, "Side of the screen", "notifications", "position", &[("Left", "left"), ("Right", "right")], cx),
                 self.number_row(c, "Stay for", "Unless the program says", ("notifications", "timeout", 1.0, 1.0, 60.0, " s"), cx),
                 self.number_row(c, "At once", "", ("notifications", "max_toasts", 1.0, 1.0, 10.0, ""), cx),
+                self.number_row(c, "Curve into the bar", "", ("notifications", "flare", 4.0, 0.0, 120.0, " px"), cx),
             ]),
             ("Tabby", vec![
                 self.switch_row(c, "Words per minute", "", "critters", "show_wpm", cx),

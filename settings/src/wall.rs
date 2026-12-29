@@ -141,6 +141,44 @@ fn painters() -> Vec<u32> {
     }).collect()
 }
 
+/// How bright a picture looks, from 0 black to 1 white.
+fn brightness(p: &Path) -> Option<f32> {
+    let small = image::open(thumbnail(p)?).ok()?.to_rgb8();
+    let seen = |p: &image::Rgb<u8>| {
+        let f = |v: u8| (v as f32 / 255.0).powf(2.2);
+        let y = 0.2126 * f(p.0[0]) + 0.7152 * f(p.0[1]) + 0.0722 * f(p.0[2]);
+        // CIE lightness: as the eye takes it, not as the light measures.
+        if y > 0.008856 { 1.16 * y.cbrt() - 0.16 } else { 9.033 * y }
+    };
+    Some(small.pixels().map(seen).sum::<f32>() / small.pixels().len().max(1) as f32)
+}
+
+/// Where the bar reads how bright each display's wallpaper is.
+fn bright_file() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home("~/.local/state")).join("bongobar/wallpaper.json")
+}
+
+/// Whether the wallpapers are light ones, taken together.
+pub fn light() -> bool {
+    let all: BTreeMap<String, f32> = std::fs::read(bright_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    !all.is_empty() && all.values().sum::<f32>() / all.len() as f32 >= 0.55
+}
+
+/// Tells the bar how bright they are, for its light mode.
+pub fn tell_bar(w: &Walls) {
+    let all = w.all.iter().map(|p| ("*", p)).chain(w.displays.iter().map(|(n, p)| (n.as_str(), p)));
+    let now: BTreeMap<&str, f32> = all.filter_map(|(n, p)| Some((n, (brightness(&p.image)? * 100.0).round() / 100.0))).collect();
+    let Ok(text) = serde_json::to_string(&now) else { return };
+    let file = bright_file();
+    if std::fs::read_to_string(&file).is_ok_and(|old| old == text) {
+        return;
+    }
+    let new = file.with_extension(format!("{}.new", std::process::id()));
+    if std::fs::create_dir_all(file.parent().expect("a folder")).and_then(|()| std::fs::write(&new, text)).and_then(|()| std::fs::rename(&new, &file)).is_ok() {
+        let _ = Command::new("bongobar").args(["ipc", "wallpaper"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+}
+
 /// Draws them, in place of what was there.
 pub fn show(w: &Walls) -> Result<(), String> {
     let args = w.arguments();
@@ -268,6 +306,22 @@ mod tests {
         w.set(Some("Gone"), paper("/not/there.png"));
         let a = w.arguments();
         assert_eq!((a[1].as_str(), a[9].as_str(), a.len()), ("*", "Acme", 16));
+    }
+
+    #[test]
+    fn tells_light_from_dark() {
+        let dir = std::env::temp_dir().join(format!("dials-bright-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let of = |v: u8| {
+            let p = dir.join(format!("{v}.png"));
+            image::RgbImage::from_pixel(64, 48, image::Rgb([v; 3])).save(&p).unwrap();
+            let b = brightness(&p).unwrap();
+            let _ = std::fs::remove_file(thumbnail(&p).unwrap());
+            b
+        };
+        let (dark, mid, white) = (of(20), of(119), of(255));
+        assert!(dark < 0.1 && (0.45..0.55).contains(&mid) && white > 0.99, "{dark} {mid} {white}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

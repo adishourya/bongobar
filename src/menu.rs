@@ -140,12 +140,19 @@ pub struct Marks {
     pub hover: Option<(usize, i32)>,
 }
 
-/// Draws the menu, with only the corners in `round` rounded: [top-left, top-right, bottom-right,
+/// Draws the menu, `glass` see-through, with only the corners in `round` rounded: [top-left, top-right, bottom-right,
 /// bottom-left]
-pub fn draw(c: &mut Ctx, w: f32, h: f32, items: &[Item], round: [bool; 4], m: Marks) {
+pub fn draw(c: &mut Ctx, w: f32, h: f32, items: &[Item], round: [bool; 4], m: Marks, glass: f32) {
     let t = c.theme;
     draw::clear(c.pm, Rgba(0, 0, 0, 0));
     c.rounded_corners(0.0, 0.0, w, h, 12.0, round, t.bg);
+    if glass > 0.0 {
+        draw::fade(c.pm, 1.0 - glass);
+        // one round corner: against the bar and the frame's left side both
+        if round.iter().filter(|r| **r).count() == 1 {
+            c.leave_corner(0.0, if t.bottom() { h } else { 0.0 }, false, t.bottom(), glass);
+        }
+    }
     let tx = text_x(items);
     for (i, it) in items.iter().enumerate() {
         let y = PAD + ROW * i as f32;
@@ -199,7 +206,7 @@ mod tests {
         let (w, h) = size(&mut text, s, theme.text_size, &it);
         let mut pm = tiny_skia::Pixmap::new((w as f32 * s) as u32, (h as f32 * s) as u32).unwrap();
         let mut c = Ctx { pm: &mut pm, text: &mut text, s, theme: &theme, art: &mut art, dry: false };
-        draw(&mut c, w as f32, h as f32, &it, [true; 4], Marks { current: Some(2), hover: Some((1, 0)), workspace: 0 });
+        draw(&mut c, w as f32, h as f32, &it, [true; 4], Marks { current: Some(2), hover: Some((1, 0)), workspace: 0 }, 0.0);
         pm.save_png(std::env::var("MENU_PNG").unwrap_or("menu.png".into())).unwrap();
     }
 
