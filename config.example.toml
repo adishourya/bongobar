@@ -1,7 +1,8 @@
 # bongobar settings: ~/.config/bongobar/config.toml
 #
 # Every key is optional and these are the defaults. Save the file and the bar redraws at once;
-# a mistake shows as a notification and the bar keeps its last good settings.
+# a mistake shows as a notification and the bar keeps its last good settings, also when it starts
+# with one.
 # Colours are "#rrggbb" or "#rrggbbaa". Sizes are in logical pixels.
 
 # A font family (as fc-match knows it) or a path to a .ttf / .otf

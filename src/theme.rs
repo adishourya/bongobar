@@ -995,6 +995,82 @@ mod tests {
         assert!(Theme::parse("[bar]\nheigth = 30").unwrap_err().contains("heigth"));
         assert!(Theme::parse("[colours]\ntext = \"red\"").unwrap_err().contains("not a colour"));
     }
+
+    #[test]
+    fn a_mistake_starts_with_the_last_config_that_worked() {
+        let d = std::env::temp_dir().join(format!("bongobar-start-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (c, k) = (d.join("config.toml"), d.join("state/last.toml"));
+        assert_eq!(start(&c, &k), (Theme::default(), None), "no config: the defaults");
+        std::fs::write(&c, "[bar]\nheigth = 42\n").unwrap();
+        let (t, e) = start(&c, &k);
+        assert!(t == Theme::default() && e.unwrap().contains("heigth"), "none has worked yet");
+        std::fs::write(&c, "[bar]\nheight = 42\n").unwrap();
+        let good = start(&c, &k);
+        assert_eq!((good.0.height, &good.1), (42, &None));
+        std::fs::write(&c, "[bar]\nheigth = 50\n").unwrap();
+        let (t, e) = start(&c, &k);
+        assert!(t == good.0 && e.is_some(), "the last that worked, and the mistake told");
+        assert_eq!(saved(&k).as_deref(), Some("[bar]\nheight = 42\n"), "a broken one isn't kept");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_config_halfway_through_a_save_is_no_config() {
+        let p = std::env::temp_dir().join(format!("bongobar-saved-{}.toml", std::process::id()));
+        assert_eq!(saved(&p), None, "moved away");
+        std::fs::write(&p, "\n").unwrap();
+        assert_eq!(saved(&p), None, "emptied");
+        std::fs::write(&p, "[bar]\nheight = 42\n").unwrap();
+        assert_eq!(saved(&p).as_deref(), Some("[bar]\nheight = 42\n"));
+        std::fs::remove_file(&p).unwrap();
+    }
+}
+
+/// The config's text, unless the file is missing or blank. Editors that move the old file away or
+/// empty it before writing leave it so for a moment: not a wish for the defaults.
+pub fn saved(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path).ok().filter(|s| !s.trim().is_empty())
+}
+
+/// Where the last config that worked is kept, for starting with while the real one has a mistake
+pub fn kept_path() -> PathBuf {
+    crate::critters::state_dir().join("bongobar/config.last-good.toml")
+}
+
+/// Keeps a config that worked
+pub fn keep(kept: &std::path::Path, text: &str) {
+    if std::fs::read_to_string(kept).is_ok_and(|t| t == text) {
+        return;
+    }
+    if let Some(d) = kept.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    // whole or not at all
+    let part = kept.with_extension("part");
+    if std::fs::write(&part, text).is_ok() {
+        let _ = std::fs::rename(&part, kept);
+    }
+}
+
+/// The settings to start with, and what is wrong with the config. One with a mistake gives way to
+/// the last that worked; only without that are they the defaults.
+pub fn start(config: &std::path::Path, kept: &std::path::Path) -> (Theme, Option<String>) {
+    let e = match std::fs::read_to_string(config) {
+        Ok(text) => match Theme::parse(&text) {
+            Ok(t) => {
+                if !text.trim().is_empty() {
+                    keep(kept, &text);
+                }
+                return (t, None);
+            }
+            Err(e) => e,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Theme::default(), None),
+        Err(e) => e.to_string(),
+    };
+    let last = saved(kept).and_then(|t| Theme::parse(&t).ok());
+    (last.unwrap_or_default(), Some(e))
 }
 
 /// Watches the config folder (and its parent, for the folder appearing) with inotify. The fd

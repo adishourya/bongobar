@@ -994,13 +994,15 @@ impl App {
     /// Reads the config file again after it changed; a broken one is reported as a notification
     /// and the last good settings stay.
     fn reload_config(&mut self) {
-        let text = std::fs::read_to_string(theme::config_path()).unwrap_or_default();
+        // gone or empty: an editor is halfway through saving it, and what it writes comes next
+        let Some(text) = theme::saved(&theme::config_path()) else { return };
         if self.config_text.as_ref() == Some(&text) {
             return;
         }
         self.config_text = Some(text.clone());
         match theme::Theme::parse(&text) {
             Ok(t) => {
+                theme::keep(&theme::kept_path(), &text);
                 self.apply_theme(t);
                 self.caffeine_config();
             }
@@ -1967,10 +1969,7 @@ fn main() {
     let ext_ws = if in_hypr { None } else { extws::ExtWs::bind(&globals, &qh) };
     let hyprland = in_hypr || (ext_ws.is_none() && hypr::request("j/version").is_ok());
 
-    let (theme, config_err) = match theme::Theme::load() {
-        Ok(t) => (t, None),
-        Err(e) => (theme::Theme::default(), Some(e)),
-    };
+    let (theme, config_err) = theme::start(&theme::config_path(), &theme::kept_path());
     let font = theme::font_path(&theme.font).expect("no font found");
     let text = draw::Text::load(&font).expect("font");
 
